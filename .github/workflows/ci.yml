@@ -1,0 +1,36 @@
+name: CI
+on: [push, pull_request]
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python: ["3.13", "3.14"]
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_PASSWORD: ci-only
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 3s --health-timeout 5s --health-retries 10
+    env:
+      UV_PYTHON: ${{ matrix.python }}
+      IBOOT_DATABASE_URL: postgresql+asyncpg://postgres:ci-only@localhost:5432/postgres
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v7
+        with:
+          version: "0.11.6"
+      - run: uv sync --locked
+      - run: uv run ruff check .
+      - run: uv run ruff format --check .
+      - run: uv run mypy iboot tests
+      - run: uv run alembic upgrade head
+      - run: uv run alembic check
+      - run: IBOOT_TEST_DATABASE_URL="$IBOOT_DATABASE_URL" uv run pytest --cov=iboot
+      - run: uv run alembic downgrade base
