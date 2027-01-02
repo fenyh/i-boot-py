@@ -25,7 +25,7 @@ async def probe(client: httpx.AsyncClient, url: HttpUrl) -> bool:
     try:
         response = await client.get(str(url))
         return bool(response.is_success and response.json()["data"] == "up")
-    except (httpx.HTTPError, ValueError, TypeError, KeyError):
+    except httpx.HTTPError, ValueError, TypeError, KeyError:
         return False
 
 
@@ -73,7 +73,7 @@ async def watch(settings: MonitorSettings) -> None:
                         "i-boot service status changed",
                         "\n".join(changes),
                     )
-                except (OSError, ValueError):
+                except OSError, ValueError:
                     logging.exception("Monitor notification failed")
                     await asyncio.sleep(settings.interval)
                     continue

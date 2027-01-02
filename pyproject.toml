@@ -2,7 +2,7 @@
 name = "i-boot-py"
 version = "0.4.0"
 description = "Async FastAPI starter with PostgreSQL, scoped permissions and typed responses"
-requires-python = ">=3.13,<3.15"
+requires-python = ">=3.14,<3.15"
 license = "Apache-2.0"
 dependencies = [
     "redis>=6,<9",
@@ -33,10 +33,6 @@ asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
 pythonpath = ["."]
-
-[tool.coverage.run]
-# The C tracer drops lines after awaits on Python 3.13; sys.monitoring tracks them correctly.
-core = "sysmon"
 
 [tool.ruff]
 extend-exclude = ["migrations/versions"]

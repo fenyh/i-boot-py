@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/fenyh/i-boot-py/actions/workflows/ci.yml/badge.svg)](https://github.com/fenyh/i-boot-py/actions/workflows/ci.yml) · [Apache-2.0](LICENSE) · [贡献指南](CONTRIBUTING.md)
 
-**0.4.0 · Python 3.13 / 3.14 · FastAPI · SQLAlchemy 2 · PostgreSQL**
+**0.4.0 · Python 3.14 · FastAPI · SQLAlchemy 2 · PostgreSQL**
 
 参考 [i-boot4](https://github.com/fenyh/i-boot4) 的异步管理系统脚手架。登录后可以直接管理用户、角色、部门、岗位、菜单、区域、字典、系统参数和公告；从已有业务表生成接口、管理表单和权限迁移。管理台由 FastAPI 同源提供，无需前端构建。
 
@@ -18,12 +18,13 @@
 
 ## 本地启动
 
-准备 [uv](https://docs.astral.sh/uv/) 和 Docker Compose。默认使用 Python 3.13，CI 同时验证 3.14。以下命令在仓库根目录执行。
+准备 [uv](https://docs.astral.sh/uv/) 和 Docker Compose。项目仅支持 Python 3.14.x，开发环境、CI 和 Docker 使用同一 Python 次版本。以下命令在仓库根目录执行。
 
 ```bash
 git clone https://github.com/fenyh/i-boot-py.git
 cd i-boot-py
 cp .env.example .env
+uv python install 3.14
 uv sync --locked
 docker compose up -d --wait
 uv run alembic upgrade head
@@ -90,7 +91,7 @@ HTTP 状态表示请求结果，业务成功码为 200。分页的 `size` 是符
 ## 升级到 0.4.0
 
 1. 暂停新上传，等待在途上传完成，停止服务并备份 PostgreSQL。**迁移 0304 会清空未完成的上传会话和分片**，已完成的文件会写入 `IBOOT_UPLOAD_DIR`（默认 `uploads`）。确保空间充足，迁移和运行服务使用同一个持久化目录。
-2. 更新代码，运行 `uv sync --locked`。有业务迁移的工程先按[迁移与权限变更](docs/部署.md#升级与可选配置)合并迁移头。
+2. 更新代码，在项目目录运行 `uv python install 3.14` 和 `uv sync --locked`，用 `uv run python --version` 确认环境为 3.14.x。有业务迁移的工程先按[迁移与权限变更](docs/部署.md#升级与可选配置)合并迁移头。
 3. 执行 `uv run alembic upgrade head` 和 `uv run alembic check`。核对自定义角色的删除权限及监控权限，确认旧文件可由管理员读取。后续备份需同时包含数据库和上传目录。
 
 本项目使用独立的数据库结构、管理台和路由，不能直接连接 i-boot4 的库。两者的功能边界见[开发说明](docs/开发与生成.md)。

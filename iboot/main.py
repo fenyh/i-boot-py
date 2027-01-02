@@ -128,7 +128,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             if not config.api_only:
                 try:
                     await scheduler.register()
-                except (OSError, PostgresError, TimeoutError):
+                except OSError, PostgresError, TimeoutError:
                     if config.scheduler:
                         raise
                     jobs.logger.warning(

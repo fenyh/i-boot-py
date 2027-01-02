@@ -224,7 +224,7 @@ async def login(body: Credentials, request: Request, response: Response) -> Resu
     if key:
         try:
             password = await to_thread.run_sync(key.open, password)
-        except (ValueError, InvalidTag):
+        except ValueError, InvalidTag:
             raise unauthorized() from None
     if not 1 <= len(password) <= 256:
         raise unauthorized()

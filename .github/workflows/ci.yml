@@ -6,9 +6,6 @@ permissions:
 jobs:
   verify:
     runs-on: ubuntu-latest
-    strategy:
-      matrix:
-        python: ["3.13", "3.14"]
     services:
       redis:
         image: redis:7-alpine
@@ -24,7 +21,6 @@ jobs:
           --health-interval 3s --health-timeout 5s --health-retries 10
     env:
       IBOOT_TEST_REDIS_URL: redis://localhost:6379/11
-      UV_PYTHON: ${{ matrix.python }}
       IBOOT_DATABASE_URL: postgresql+asyncpg://postgres:ci-only@localhost:5432/postgres
     steps:
       - uses: actions/checkout@v6
