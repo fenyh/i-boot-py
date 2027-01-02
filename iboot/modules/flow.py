@@ -122,3 +122,40 @@ async def areas(request: Request, session: Session) -> Result[list[dict[str, obj
     if rule and rule.mode == "hot":
         flow.areas = data
     return Result(data=data)
+
+
+@public.get("/areas/{key}")
+async def area(key: int, session: Session) -> Result[dict[str, object]]:
+    row = (
+        (
+            await session.execute(
+                select(Catalog.id, Catalog.name, Catalog.code, Catalog.parent_id).where(
+                    Catalog.kind == "areas", Catalog.enabled, Catalog.id == key
+                )
+            )
+        )
+        .mappings()
+        .one_or_none()
+    )
+    if row is None:
+        raise Problem(Error.CATALOG_NOT_FOUND, "Unknown area")
+    return Result(data=dict(row))
+
+
+@public.get("/areas/{key}/children")
+async def children(key: int, session: Session) -> Result[list[dict[str, object]]]:
+    rows = await session.execute(
+        select(Catalog.id, Catalog.name, Catalog.code, Catalog.parent_id)
+        .where(Catalog.kind == "areas", Catalog.enabled, Catalog.parent_id == key)
+        .order_by(Catalog.position, Catalog.id)
+    )
+    return Result(data=[dict(r) for r in rows.mappings()])
+
+
+@public.get("/areas/{key}/parent")
+async def parent(key: int, session: Session) -> Result[dict[str, object] | None]:
+    row = (await area(key, session)).data
+    parent_id = row["parent_id"]
+    return Result(
+        data=(await area(parent_id, session)).data if isinstance(parent_id, int) else None
+    )

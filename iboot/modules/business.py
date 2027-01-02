@@ -28,10 +28,16 @@ class Resource:
         self.spec = spec
         self.table = metadata.tables[spec["id"]]
         self.tree = next((n for n, f in spec["fields"].items() if f.get("widget") == "tree"), None)
+        self.detail_fields: dict[str, Any] = {}
         self.detail: Table | None = None
         if spec["detail"]:
             child, self.foreign = spec["detail"].split(".")
             self.detail = metadata.tables[child]
+            self.detail_fields = spec.get("detail_fields", {})
+            if "detail_fields" not in spec:
+                from iboot.generate import describe
+
+                self.detail_fields = describe(self.detail, self.foreign)
         self.lookups = {}
         for name, field in spec["fields"].items():
             widget = field.get("widget", "")
@@ -60,7 +66,7 @@ class Resource:
                 descriptor["options"] = [[str(k), v] for k, v in choices]
             fields[name] = descriptor
         if self.detail is not None:
-            fields["details"] = {"title": "明细 JSON", "type": "text"}
+            fields["details"] = {"title": "明细", "type": "details", "columns": self.detail_fields}
         return {**self.spec, "fields": fields}
 
 
@@ -68,8 +74,8 @@ def read_specs(folder: Path) -> list[dict[str, Any]]:
     return [json.loads(p.read_text()) for p in sorted(folder.glob("*.json"))]
 
 
-async def load(db: Database, folder: Path = folder) -> dict[str, Resource]:
-    specs = await asyncio.to_thread(read_specs, folder)
+async def load(db: Database, directory: Path | None = None) -> dict[str, Resource]:
+    specs = await asyncio.to_thread(read_specs, directory or folder)
     if not specs:
         return {}
     tables = set()
@@ -167,7 +173,9 @@ async def search(
     if child is not None:
         groups: dict[int, list[dict[str, Any]]] = {}
         details = await session.execute(
-            select(child)
+            select(
+                child.c.id, child.c[resource.foreign], *(child.c[k] for k in resource.detail_fields)
+            )
             .where(child.c[resource.foreign].in_([r["id"] for r in rows]))
             .order_by(child.c.id)
         )
@@ -204,6 +212,8 @@ async def sync_details(session: Session, resource: Resource, key: int, items: An
     owned = child.c[resource.foreign] == key
     keep = []
     for item in items:
+        if set(item) - resource.detail_fields.keys() - {"id", resource.foreign}:
+            raise Problem(Error.INVALID_RECORD, "Unexpected detail field")
         values = {**record(child, item), resource.foreign: key}
         if item.get("id") is None:
             child_id = await session.scalar(

@@ -19,7 +19,13 @@ async def test_generated_resource(tmp_path: Path, app: FastAPI, admin: AsyncClie
     project(target, False)
     assert (target / "iboot/static/index.html").is_file()
     assert not (target / ".env").exists()
-    project(target, True)
+    readme = target / "README.md"
+    readme.write_text("custom")
+    export = tmp_path / "changes"
+    project(target, True, export)
+    assert (export / "README.md").is_file() and readme.read_text() == "custom"
+    with pytest.raises(FileExistsError):
+        project(target, True, export)
     with pytest.raises(SystemExit):
         project(target, False)
     db: Database = app.state.db
@@ -51,16 +57,31 @@ async def test_generated_resource(tmp_path: Path, app: FastAPI, admin: AsyncClie
                 f"CREATE TABLE {child}(id bigint PRIMARY KEY,store bigint REFERENCES {name},description text)"
             )
         )
+    helper = tmp_path / "advisor"
+    helper.write_text('#!/bin/sh\necho \'{"title":"image"}\'\n')
+    helper.chmod(0o700)
+    settings.ai = str(helper)
+    settings.design = "-"
+    await generate(settings, target, db)
+    settings.ai = None
     settings.design = str(tmp_path / "design.html")
     await generate(settings, target, db)
     assert "__SPEC__" not in await asyncio.to_thread(Path(settings.design).read_text)
+    for bad in ("parent=tree", "score=image", "title=range", "title=tree", "unknown=image"):
+        settings.field.append(bad)
+        with pytest.raises(SystemExit):
+            await generate(settings, target, db)
+        settings.field.pop()
     settings.design = False
     await generate(settings, target, db)
     with pytest.raises(SystemExit):
         await generate(settings, target, db)
     async with db.sessions.begin() as session:
         await session.execute(text(f"ALTER TABLE {name} ADD COLUMN private_note text"))
-    app.state.resources = await load(db, target / "iboot/business")
+    descriptors = tmp_path / "isolated"
+    descriptors.mkdir()
+    (target / "iboot/business" / f"{name}.json").rename(descriptors / f"{name}.json")
+    app.state.resources = await load(db, descriptors)
     url = "/api/business/" + name
     assert (await admin.get(url)).status_code == 403
     async with db.sessions.begin() as session:
@@ -94,8 +115,50 @@ async def test_generated_resource(tmp_path: Path, app: FastAPI, admin: AsyncClie
     assert (await admin.put(url + "/-1", json=body)).status_code == 404
     details = rows[0]["details"]
     assert details[0]["description"] == "first"
+    assert spec["fields"]["details"]["columns"]["description"]["type"] == "text"
+    query = {
+        "source": name,
+        "joins": [{"source": name + "_details", "left": "id", "right": name + "_details.store"}],
+        "fields": ["title", name + "_details.description"],
+    }
+    data = (await admin.post("/api/assistant/query", json=query)).json()["data"]
+    assert data["rows"] == [{"title": "Store", name + "_details.description": "first"}]
+    assert (await admin.put(path, json={**body, "details": [{"other": 1}]})).status_code == 400
     assert (await admin.get(url, params={"scoreEnd": "10"})).json()["data"]["size"] == 0
     assert (await admin.put(path, json={**body, "parent": key})).status_code == 409
     assert (await admin.put(path, json={**body, "details": details})).is_success
     assert (await admin.put(path, json={**body, "details": []})).is_success
     assert (await admin.delete(path)).is_success
+
+
+def test_scaffold_profiles(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from iboot.generate import main
+
+    target = tmp_path / "api"
+    monkeypatch.setattr(
+        "sys.argv",
+        [
+            "generate",
+            "init",
+            str(target),
+            "--type",
+            "api",
+            "--redis",
+            "--no-example",
+            "--no-admin-web",
+        ],
+    )
+    main()
+    config = (target / ".env.example").read_text().splitlines()
+    assert {
+        "IBOOT_API_ONLY=true",
+        "IBOOT_ADMIN_WEB=false",
+        "IBOOT_PRODUCTS=false",
+        "IBOOT_REDIS_URL=redis://127.0.0.1:6379/0",
+    } <= set(config)
+    monkeypatch.setattr(
+        "sys.argv", ["generate", "upgrade", str(target), "--export", str(tmp_path / "patch")]
+    )
+    main()
+    assert (tmp_path / "patch/.env.example").is_file()
+    assert (target / ".env.example").read_text().splitlines() == config

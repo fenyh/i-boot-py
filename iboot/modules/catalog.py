@@ -11,7 +11,7 @@ from iboot.core.http import Problem, Result, errors
 from iboot.core.pagination import Page, Paging, paginate
 from iboot.models import Catalog, Grant
 
-from .auth import Current, permissions
+from .auth import Current, permissions, require
 
 router = APIRouter(prefix="/catalog", tags=["Configuration"], responses=errors(401, 403, 404, 409))
 
@@ -121,3 +121,21 @@ async def remove(kind: Kind, key: int, session: Session) -> Result[None]:
     except IntegrityError as exc:
         raise Problem(Error.IN_USE, "Record is still referenced") from exc
     return Result(data=None)
+
+
+@router.get("/{kind}/{key}", dependencies=[access("read")])
+async def detail(kind: Kind, key: int, session: Session) -> Result[View]:
+    return Result(data=View.model_validate(await lookup(session, kind, key), from_attributes=True))
+
+
+@router.get("/entries/by-code/{code}", dependencies=[require("entries:read")])
+async def dictionary(code: str, session: Session) -> Result[list[View]]:
+    parent = select(Catalog.id).where(
+        Catalog.kind == "dictionaries", Catalog.enabled, Catalog.code == code
+    )
+    rows = await session.scalars(
+        select(Catalog)
+        .where(Catalog.kind == "entries", Catalog.enabled, Catalog.parent_id.in_(parent))
+        .order_by(Catalog.position, Catalog.id)
+    )
+    return Result(data=[View.model_validate(r, from_attributes=True) for r in rows])

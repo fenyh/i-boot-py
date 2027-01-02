@@ -11,7 +11,7 @@ from iboot.core.database import Database, Session
 from iboot.core.errors import Error
 from iboot.core.http import Problem, Result
 from iboot.core.pagination import Page, Paging, paginate
-from iboot.models import Challenge, Job, LoginSession, Run
+from iboot.models import Challenge, Job, LoginSession, Run, UploadSession
 
 from .auth import require
 
@@ -57,6 +57,7 @@ async def cleanup(db: Database, parameter: str) -> str:
     async with db.sessions.begin() as session:
         await session.execute(delete(LoginSession).where(LoginSession.expires_at <= func.now()))
         await session.execute(delete(Challenge).where(Challenge.expires <= func.now()))
+        await session.execute(delete(UploadSession).where(UploadSession.expires <= func.now()))
     return "Expired sessions and challenges removed"
 
 

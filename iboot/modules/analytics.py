@@ -1,0 +1,282 @@
+"""Compile typed plans against permission-scoped SQLAlchemy projections."""
+
+import operator
+import re
+from typing import Any, Literal
+
+from pydantic import BaseModel, Field, TypeAdapter, ValidationError
+from sqlalchemy import Date, DateTime, Integer, Numeric, String, func, select, true
+from sqlalchemy.sql.selectable import Subquery
+
+from iboot.core.config import Settings, hidden_permissions
+from iboot.core.errors import Error
+from iboot.core.http import Problem
+from iboot.models import (
+    Audit,
+    Catalog,
+    Grant,
+    Job,
+    LoginSession,
+    Membership,
+    Role,
+    Rule,
+    Run,
+    Upload,
+    User,
+)
+
+from .business import Resource
+from .catalog import Kind
+
+
+class Join(BaseModel, extra="forbid"):
+    source: str
+    left: str
+    right: str
+    kind: Literal["inner", "left"] = "inner"
+
+
+class Condition(BaseModel, extra="forbid"):
+    field: str
+    op: Literal["eq", "ne", "gt", "lt", "ge", "le", "contains", "starts"] = "eq"
+    value: str | int | float | bool | None
+
+
+class Metric(BaseModel, extra="forbid"):
+    function: Literal["count", "distinct", "avg", "sum", "min", "max", "percent"]
+    field: str = "*"
+    condition: Condition | None = None
+
+
+class Plan(BaseModel, extra="forbid"):
+    source: str
+    joins: list[Join] = Field(default_factory=list, max_length=4)
+    filters: list[Condition] = Field(default_factory=list, max_length=12)
+    group: str | list[str] = Field(default_factory=list)
+    fields: list[str] = Field(default_factory=list, max_length=24)
+    metrics: dict[str, Metric] = Field(default_factory=dict, max_length=8)
+    having: list[Condition] = Field(default_factory=list, max_length=8)
+    order: str | None = None
+    descending: bool = True
+    limit: int | None = Field(None, ge=1, le=2147483647)
+    # 0.2.0 single-measure plans.
+    metric: Literal["count", "distinct", "avg", "sum", "min", "max"] = "count"
+    field: str = "id"
+
+
+def sources(
+    settings: Settings, grants: set[str], resources: dict[str, Resource], admin: bool
+) -> dict[str, Subquery]:
+    tables: dict[str, Subquery] = {}
+
+    def add(name: str, query: Any, permission: str = "") -> None:
+        if (permission or name) + ":read" in grants:
+            tables[name] = query.subquery(name)
+
+    add(
+        "users",
+        select(
+            User.id,
+            User.username,
+            User.role,
+            User.enabled,
+            User.department_id,
+            User.post_id,
+            User.suspended_until,
+        ),
+    )
+    add("memberships", select(Membership.user_id, Membership.role), "users")
+    add("roles", select(Role.name).where(true() if admin else Role.name != "admin"))
+    add(
+        "grants",
+        select(Grant.role, Grant.permission).where(
+            true() if admin else Grant.role != "admin",
+            Grant.permission.not_in(hidden_permissions(settings)),
+        ),
+        "roles",
+    )
+    add(
+        "sessions",
+        select(LoginSession.id, LoginSession.user_id, User.username, LoginSession.expires_at)
+        .join(User)
+        .where(LoginSession.expires_at > func.now()),
+    )
+    add(
+        "audit",
+        select(Audit.id, Audit.username, Audit.action, Audit.status, Audit.created, Audit.trace),
+    )
+    add("jobs", select(Job.name, Job.cron, Job.description, Job.enabled))
+    add("runs", select(Run.id, Run.name, Run.started, Run.success), "jobs")
+    if settings.upload:
+        add("files", select(Upload.id, Upload.name, Upload.owner, Upload.size))
+    if settings.rules:
+        add("rules", select(Rule.id, Rule.mode, Rule.requests, Rule.seconds, Rule.enabled))
+    if settings.products:
+        from .product_model import Product
+
+        add("product", select(Product.id, Product.name, Product.sku, Product.price))
+    for kind in Kind:
+        if kind == Kind.menus and not admin:
+            continue
+        columns = [
+            Catalog.id,
+            Catalog.code,
+            Catalog.name,
+            Catalog.parent_id,
+            Catalog.enabled,
+            Catalog.position,
+        ]
+        if kind in {Kind.entries, Kind.notices}:
+            columns.append(Catalog.value)
+        add(kind.value, select(*columns).where(Catalog.kind == kind.value))
+    sensitive = re.compile("password|passwd|psd|secret|token|private_?key|api_?key", re.I)
+    for name, resource in resources.items():
+        table = resource.table
+        add(
+            name,
+            select(
+                table.c.id,
+                *(table.c[k] for k in resource.spec["fields"] if not sensitive.search(k)),
+            ),
+        )
+        child = resource.detail
+        if child is not None:
+            add(
+                name + "_details",
+                select(
+                    child.c.id,
+                    child.c[resource.foreign],
+                    *(child.c[k] for k in resource.detail_fields if not sensitive.search(k)),
+                ),
+                name,
+            )
+    return tables
+
+
+def invalid() -> Problem:
+    return Problem(Error.INVALID_QUERY, "Invalid source, field or operation")
+
+
+def predicate(column: Any, condition: Condition, question: str | None = None) -> Any:
+    op = condition.op
+    if condition.value is None:
+        if op not in {"eq", "ne"}:
+            raise invalid()
+        return column.is_(None) if op == "eq" else column.is_not(None)
+    try:
+        value = TypeAdapter(column.type.python_type).validate_python(condition.value)
+    except (ValidationError, NotImplementedError) as exc:
+        raise invalid() from exc
+    if (
+        isinstance(value, str)
+        and question is not None
+        and value not in question
+        and value not in {"0", "1", "成功", "失败", "POST /api/auth/login"}
+        and not re.fullmatch(r"[0-9]{4}(-[0-9]{2}){0,2}", value)
+    ):
+        raise invalid()
+    if op in {"contains", "starts"}:
+        if not isinstance(column.type, String):
+            raise invalid()
+        return (
+            column.icontains(value, autoescape=True)
+            if op == "contains"
+            else column.istartswith(value, autoescape=True)
+        )
+    if isinstance(value, bool) and op not in {"eq", "ne"}:
+        raise invalid()
+    return getattr(operator, op)(column, value)
+
+
+def compile_plan(plan: Plan, tables: dict[str, Subquery], question: str | None = None) -> Any:
+    if plan.source not in tables:
+        raise invalid()
+    root = tables[plan.source]
+    active = {plan.source: root}
+    relation: Any = root
+
+    def column(key: str) -> Any:
+        table, _, field = key.rpartition(".")
+        source = active.get(table or plan.source)
+        if source is None or field not in source.c:
+            raise invalid()
+        return source.c[field]
+
+    for join in plan.joins:
+        left = column(join.left)
+        if join.source in active or join.source not in tables:
+            raise invalid()
+        other = tables[join.source]
+        active[join.source] = other
+        right = column(join.right)
+        if right.table is not other or left.type.python_type != right.type.python_type:
+            raise invalid()
+        relation = relation.join(other, left == right, isouter=join.kind == "left")
+
+    def dimension(key: str) -> Any:
+        unit, sep, name = key.partition(":")
+        if not sep:
+            return column(key)
+        col = column(name)
+        if unit not in {"year", "month", "day"} or not isinstance(col.type, (DateTime, Date)):
+            raise invalid()
+        return func.date_trunc(unit, col)
+
+    def aggregate(metric: Metric) -> Any:
+        fn = metric.function
+        if fn == "percent":
+            if not metric.condition:
+                raise invalid()
+            cond = predicate(column(metric.condition.field), metric.condition, question)
+            return (100 * func.count().filter(cond) / func.nullif(func.count(), 0)).cast(
+                Numeric(10, 4)
+            )
+        col: Any = column(metric.field) if metric.field != "*" else None
+        if fn != "count" and col is None:
+            raise invalid()
+        if fn in {"min", "max"} and not isinstance(
+            col.type, (Integer, Numeric, Date, DateTime, String)
+        ):
+            raise invalid()
+        if fn in {"avg", "sum"} and not isinstance(col.type, (Integer, Numeric)):
+            raise invalid()
+        result = func.count(col.distinct()) if fn == "distinct" else getattr(func, fn)(col)
+        if metric.condition:
+            result = result.filter(
+                predicate(column(metric.condition.field), metric.condition, question)
+            )
+        return result.cast(Numeric) if fn == "avg" else result
+
+    groups = (
+        {"group": dimension(plan.group)}
+        if isinstance(plan.group, str)
+        else {k: dimension(k) for k in plan.group}
+    )
+    metrics = plan.metrics
+    if plan.fields:
+        if groups or metrics or plan.having:
+            raise invalid()
+        result = {k: column(k) for k in plan.fields}
+    else:
+        if not metrics:
+            metrics = {"value": Metric(function=plan.metric, field=plan.field)}
+        if groups.keys() & metrics.keys() or any(
+            not k.isidentifier() or len(k.encode()) > 63 for k in metrics
+        ):
+            raise invalid()
+        result = {**groups, **{k: aggregate(m) for k, m in metrics.items()}}
+    query = select(*(v.label(k) for k, v in result.items())).select_from(relation)
+    for cond in plan.filters:
+        query = query.where(predicate(column(cond.field), cond, question))
+    query = query.group_by(*groups.values())
+    for cond in plan.having:
+        if cond.field not in result:
+            raise invalid()
+        query = query.having(predicate(result[cond.field], cond))
+    order = plan.order or next(iter(metrics or result))
+    sort = column(order) if plan.fields and order not in result else result.get(order)
+    if sort is None:
+        raise invalid()
+    return query.order_by(
+        (sort.desc() if plan.descending else sort.asc()).nulls_last(), *result.values()
+    ).limit(plan.limit)

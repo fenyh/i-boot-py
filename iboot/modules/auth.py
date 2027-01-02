@@ -1,10 +1,12 @@
 import hashlib
 import secrets
+from base64 import b64encode
 from datetime import UTC, datetime, timedelta
 from typing import Annotated
 
 from anyio import to_thread
 from argon2.exceptions import VerifyMismatchError
+from cryptography.exceptions import InvalidTag
 from fastapi import APIRouter, Depends, Request, Response, params
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field, SecretStr
@@ -24,7 +26,7 @@ class Credentials(BaseModel):
     username: Username
     challenge: str = ""
     answer: int | None = None
-    password: SecretStr = Field(min_length=1, max_length=256)
+    password: SecretStr = Field(min_length=1, max_length=4096)
 
 
 class Token(BaseModel):
@@ -95,11 +97,14 @@ def require(permission: str) -> params.Depends:
 
 class Puzzle(BaseModel):
     key: str
+    image: str | None = None
     question: str
 
 
 @router.get("/captcha")
-async def captcha(request: Request, session: Session) -> Result[Puzzle | None]:
+async def captcha(
+    request: Request, session: Session, graphic: bool = False
+) -> Result[Puzzle | None]:
     db: Database = request.app.state.db
     if not db.settings.captcha:
         return Result(data=None)
@@ -107,7 +112,27 @@ async def captcha(request: Request, session: Session) -> Result[Puzzle | None]:
     a, b = secrets.randbelow(50), secrets.randbelow(50)
     await session.execute(delete(Challenge).where(Challenge.expires <= func.now()))
     session.add(Challenge(key=key, answer=a + b, expires=datetime.now(UTC) + timedelta(minutes=2)))
-    return Result(data=Puzzle(key=key, question=f"{a} + {b} = ?"))
+    question = f"{a} + {b} = ?"
+    if graphic:
+        glyphs = "".join(
+            f'<text x="{10 + i * 14}" y="{26 + secrets.randbelow(6)}" transform="rotate({secrets.randbelow(15) - 7} {10 + i * 14} 25)">{ch}</text>'
+            for i, ch in enumerate(question)
+        )
+        svg = f'<svg xmlns="http://www.w3.org/2000/svg" width="180" height="42" font-size="21" fill="#183262"><rect width="180" height="42" fill="#edf3ff"/>{glyphs}</svg>'
+        return Result(
+            data=Puzzle(
+                key=key,
+                question="计算图中算式",
+                image="data:image/svg+xml;base64," + b64encode(svg.encode()).decode(),
+            )
+        )
+    return Result(data=Puzzle(key=key, question=question))
+
+
+@router.get("/key")
+async def public_key(request: Request) -> Result[str | None]:
+    key = request.app.state.login_key
+    return Result(data=key.public if key else None)
 
 
 @router.post("/login")
@@ -128,11 +153,18 @@ async def login(body: Credentials, request: Request, response: Response) -> Resu
         user = await session.scalar(select(User).where(User.username == body.username, active))
 
     # Never hold a connection while waiting for a password worker.
+    password = body.password.get_secret_value()
+    key = request.app.state.login_key
+    if key:
+        try:
+            password = await to_thread.run_sync(key.open, password)
+        except (ValueError, InvalidTag):
+            raise unauthorized() from None
+    if not 1 <= len(password) <= 256:
+        raise unauthorized()
     encoded = user.password_hash if user else request.app.state.dummy_hash
     try:
-        await to_thread.run_sync(
-            hasher.verify, encoded, body.password.get_secret_value(), limiter=password_workers
-        )
+        await to_thread.run_sync(hasher.verify, encoded, password, limiter=password_workers)
     except VerifyMismatchError:
         raise Problem(
             Error.BAD_CREDENTIALS, "Invalid credentials", {"WWW-Authenticate": "Bearer"}

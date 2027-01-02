@@ -1,7 +1,9 @@
 import asyncio
 import json
 import os
+from base64 import b64decode
 from uuid import uuid4
+from xml.etree import ElementTree
 
 import pytest
 from fastapi import FastAPI
@@ -14,6 +16,9 @@ from tests.conftest import PASSWORD
 async def test_captcha_is_single_use(app: FastAPI, admin: AsyncClient) -> None:
     db: Database = app.state.db
     db.settings.captcha = True
+    puzzle = (await admin.get("/api/auth/captcha?graphic=true")).json()["data"]
+    svg = ElementTree.fromstring(b64decode(puzzle["image"].partition(",")[2]))
+    assert svg.tag == "{http://www.w3.org/2000/svg}svg" and len(svg) > 2
     challenge = (await admin.get("/api/auth/captcha")).json()["data"]
     left, _, right, *_ = challenge["question"].split()
     data = {

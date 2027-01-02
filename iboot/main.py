@@ -18,6 +18,7 @@ from iboot.core.http import Problem, Result, errors, install_http
 
 from . import __version__
 from .core.logging import configure_logging
+from .core.login_key import LoginKey
 from .core.security import hasher
 from .models import Catalog
 from .modules import accounts, assistant, auth, business, catalog, files, flow, jobs
@@ -28,6 +29,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         configure_logging()
+        app.state.login_key = (
+            await to_thread.run_sync(LoginKey, config.login_key) if config.login_key else None
+        )
         db = Database(config)
         app.state.db = db
         limiter = flow.Flow(db)
@@ -56,6 +60,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app = FastAPI(
         title="i-boot-py", version=__version__, lifespan=lifespan, responses=errors(422, 500)
     )
+    app.state.analytics = {}
     install_http(app)
     app.include_router(auth.router, prefix="/api")
     app.include_router(business.router, prefix="/api")
@@ -87,7 +92,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise Problem(Error.DATABASE_UNAVAILABLE, "Database unavailable") from exc
         return Result(data="up")
 
-    if config.api_only:
+    if config.api_only or not config.admin_web:
         return app
 
     @app.get("/api/console")

@@ -1,3 +1,5 @@
+from pathlib import Path
+
 from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -16,10 +18,28 @@ class Settings(BaseSettings):
     redis_url: SecretStr | None = None
     scheduler: bool = False
     rules: bool = False
+    login_key: Path | None = None
     captcha: bool = False
     upload: bool = False
     products: bool = True
     api_only: bool = False
+    admin_web: bool = True
     assistant_url: str | None = None
     assistant_key: SecretStr | None = None
+    search_url: str | None = None
     assistant_model: str = "default"
+
+
+def hidden_permissions(settings: Settings) -> set[str]:
+    features = {
+        "assistant": settings.assistant_url,
+        "rules": settings.rules,
+        "files": settings.upload,
+        "product": settings.products,
+    }
+    return {
+        f"{name}:{action}"
+        for name, enabled in features.items()
+        if not enabled
+        for action in ("read", "write")
+    }

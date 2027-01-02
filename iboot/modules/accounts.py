@@ -1,11 +1,12 @@
 from datetime import datetime
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Request
 from pydantic import AwareDatetime, BaseModel, Field
 from sqlalchemy import delete, func, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import IntegrityError
 
+from iboot.core.config import hidden_permissions
 from iboot.core.database import Session
 from iboot.core.errors import Error
 from iboot.core.http import Problem, Result, errors
@@ -43,6 +44,7 @@ class RoleView(BaseModel):
 
 
 class Online(BaseModel):
+    user_id: int
     id: int
     username: str
     expires_at: datetime
@@ -138,24 +140,28 @@ async def delete_user(key: int, user: Current, session: Session) -> Result[None]
 
 
 @router.get("/roles", dependencies=[require("roles:read")])
-async def roles(session: Session) -> Result[list[RoleView]]:
+async def roles(session: Session, request: Request, user: Current) -> Result[list[RoleView]]:
     rows = await session.execute(
         select(Role.name, Grant.permission).outerjoin(Grant).order_by(Role.name, Grant.permission)
     )
+    hidden = hidden_permissions(request.app.state.db.settings)
     grouped: dict[str, list[str]] = {}
     for name, permission in rows:
+        if name == "admin" and user.role != "admin":
+            continue
         grants = grouped.setdefault(name, [])
-        if permission:
+        if permission and permission not in hidden:
             grants.append(permission)
     return Result(data=[RoleView(name=k, permissions=v) for k, v in grouped.items()])
 
 
 @router.post("/roles", dependencies=[require("roles:write")])
-async def save_role(body: RoleView, session: Session) -> Result[None]:
+async def save_role(body: RoleView, session: Session, request: Request) -> Result[None]:
     if body.name == "admin":
         raise Problem(Error.RESERVED_ROLE, "Administrator grants are reserved")
     available = set(await session.scalars(select(Grant.permission).where(Grant.role == "admin")))
-    if not set(body.permissions) <= available - {
+    hidden = hidden_permissions(request.app.state.db.settings)
+    if not set(body.permissions) <= available - hidden - {
         "roles:write",
         "users:write",
         "rules:write",
@@ -164,7 +170,9 @@ async def save_role(body: RoleView, session: Session) -> Result[None]:
     }:
         raise Problem(Error.INVALID_GRANT, "Unknown or reserved permission")
     await session.execute(insert(Role).values(name=body.name).on_conflict_do_nothing())
-    await session.execute(delete(Grant).where(Grant.role == body.name))
+    await session.execute(
+        delete(Grant).where(Grant.role == body.name, Grant.permission.not_in(hidden))
+    )
     session.add_all(Grant(role=body.name, permission=p) for p in set(body.permissions))
     return Result(data=None)
 
@@ -183,7 +191,7 @@ async def delete_role(name: str, session: Session) -> Result[None]:
 @router.get("/sessions", dependencies=[require("sessions:read")])
 async def online(session: Session) -> Result[list[Online]]:
     rows = await session.execute(
-        select(LoginSession.id, User.username, LoginSession.expires_at)
+        select(LoginSession.id, LoginSession.user_id, User.username, LoginSession.expires_at)
         .join(User)
         .where(LoginSession.expires_at > func.now())
         .order_by(LoginSession.id.desc())
@@ -207,3 +215,61 @@ async def events(session: Session, params: Paging) -> Result[Page[Event]]:
             | (Audit.trace == params.name)
         )
     return Result(data=await paginate(session, query, params, Event))
+
+
+@router.get("/roles/{name}/members", dependencies=[require("users:read"), require("roles:read")])
+async def members(name: str, session: Session, user: Current) -> Result[list[int]]:
+    if name == "admin" and user.role != "admin":
+        raise Problem(Error.FORBIDDEN, "Administrator required")
+    ids = await session.scalars(
+        select(User.id)
+        .where(
+            (User.role == name)
+            | User.id.in_(select(Membership.user_id).where(Membership.role == name))
+        )
+        .order_by(User.id)
+    )
+    return Result(data=list(ids))
+
+
+@router.put("/roles/{name}/members", dependencies=[require("users:write"), require("roles:write")])
+async def assign_members(name: str, ids: list[int], session: Session) -> Result[None]:
+    if name == "admin":
+        raise Problem(Error.RESERVED_ROLE, "Edit administrator accounts individually")
+    if not await session.get(Role, name):
+        raise Problem(Error.ROLE_NOT_FOUND, "Unknown role")
+    roles = dict(
+        (await session.execute(select(User.id, User.role).where(User.id.in_(ids)))).tuples().all()
+    )
+    if set(roles) != set(ids):
+        raise Problem(Error.USER_NOT_FOUND, "Unknown user")
+    await session.execute(delete(Membership).where(Membership.role == name))
+    session.add_all(
+        Membership(role=name, user_id=k) for k, primary in roles.items() if primary != name
+    )
+    return Result(data=None)
+
+
+@router.get("/audit/{key}", dependencies=[require("audit:read")])
+async def event(key: int, session: Session) -> Result[Event]:
+    row = await session.get(Audit, key)
+    if not row:
+        raise Problem(Error.RESOURCE_NOT_FOUND, "Unknown event")
+    return Result(data=Event.model_validate(row, from_attributes=True))
+
+
+class Suspension(BaseModel):
+    until: AwareDatetime | None
+
+
+@router.put("/users/{key}/suspension", dependencies=[require("users:write")])
+async def suspend(key: int, body: Suspension, user: Current, session: Session) -> Result[None]:
+    if user.id == key:
+        raise Problem(Error.OWN_ACCOUNT, "Cannot suspend yourself")
+    row = await session.get(User, key)
+    if not row:
+        raise Problem(Error.USER_NOT_FOUND, "Unknown account")
+    row.suspended_until = body.until
+    if body.until:
+        await session.execute(delete(LoginSession).where(LoginSession.user_id == key))
+    return Result(data=None)

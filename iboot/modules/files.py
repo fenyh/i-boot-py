@@ -1,14 +1,17 @@
+from datetime import UTC, datetime, timedelta
+from secrets import token_hex
 from urllib.parse import quote
 
 from fastapi import APIRouter, Response, UploadFile
-from pydantic import BaseModel
-from sqlalchemy import select
+from pydantic import BaseModel, Field
+from sqlalchemy import func, select
+from sqlalchemy.dialects.postgresql import insert
 
 from iboot.core.database import Session
 from iboot.core.errors import Error
 from iboot.core.http import Problem, Result
 from iboot.core.pagination import Page, Paging, paginate
-from iboot.models import Upload
+from iboot.models import Upload, UploadPart, UploadSession
 
 from .auth import Current, require
 
@@ -65,3 +68,75 @@ async def remove(key: int, session: Session) -> Result[None]:
     if row:
         await session.delete(row)
     return Result(data=None)
+
+
+PART_SIZE = 2 * 1024 * 1024
+
+
+class Initiate(BaseModel):
+    name: str = Field(min_length=1, max_length=255)
+    size: int = Field(gt=0, le=64 * 1024 * 1024)
+
+
+@router.post("/parts", dependencies=[require("files:write")])
+async def initiate(body: Initiate, user: Current, session: Session) -> Result[str]:
+    key = token_hex(16)
+    session.add(
+        UploadSession(
+            key=key,
+            owner_id=user.id,
+            expires=datetime.now(UTC) + timedelta(days=1),
+            **body.model_dump(),
+        )
+    )
+    return Result(data=key)
+
+
+async def pending(key: str, user: Current, session: Session) -> UploadSession:
+    row = await session.scalar(
+        select(UploadSession)
+        .where(
+            UploadSession.key == key,
+            UploadSession.owner_id == user.id,
+            UploadSession.expires > func.now(),
+        )
+        .with_for_update()
+    )
+    if row is None:
+        raise Problem(Error.FILE_NOT_FOUND, "Unknown upload")
+    return row
+
+
+@router.put("/parts/{key}/{number}", dependencies=[require("files:write")])
+async def put_part(
+    key: str, number: int, file: UploadFile, user: Current, session: Session
+) -> Result[None]:
+    row = await pending(key, user, session)
+    size = min(PART_SIZE, row.size - number * PART_SIZE)
+    if number < 0 or size <= 0 or size != file.size:
+        raise Problem(Error.INVALID_RECORD, "Invalid part number or length")
+    content = await file.read(size)
+    await session.execute(
+        insert(UploadPart)
+        .values(key=key, number=number, content=content)
+        .on_conflict_do_update(
+            index_elements=[UploadPart.key, UploadPart.number], set_={"content": content}
+        )
+    )
+    return Result(data=None)
+
+
+@router.post("/parts/{key}/complete", dependencies=[require("files:write")])
+async def complete(key: str, user: Current, session: Session) -> Result[FileView]:
+    pending_file = await pending(key, user, session)
+    parts = await session.scalars(
+        select(UploadPart.content).where(UploadPart.key == key).order_by(UploadPart.number)
+    )
+    content = b"".join(parts)
+    if len(content) != pending_file.size:
+        raise Problem(Error.WRITE_CONFLICT, "Missing parts")
+    row = Upload(name=pending_file.name, size=len(content), content=content, owner=user.username)
+    session.add(row)
+    await session.delete(pending_file)
+    await session.flush()
+    return Result(data=FileView.model_validate(row, from_attributes=True))

@@ -1,5 +1,6 @@
 import os
 from collections.abc import AsyncIterator
+from pathlib import Path
 
 import pytest
 from fastapi import FastAPI
@@ -10,8 +11,19 @@ from sqlalchemy.ext.asyncio import async_sessionmaker
 from iboot.cli import create_user
 from iboot.core.database import Database, Settings
 from iboot.main import create_app
+from iboot.modules import business
 
 PASSWORD = "test-only-password"
+
+
+@pytest.fixture(autouse=True)
+def framework_defaults(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    # Generated business tables belong to the host project, not the framework test DB.
+    monkeypatch.setattr(business, "folder", tmp_path / "resources")
+    for key in ("CAPTCHA", "API_ONLY", "SCHEDULER"):
+        monkeypatch.setenv("IBOOT_" + key, "false")
+    monkeypatch.setenv("IBOOT_PRODUCTS", "true")
+    monkeypatch.setenv("IBOOT_ADMIN_WEB", "true")
 
 
 @pytest.fixture

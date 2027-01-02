@@ -332,3 +332,32 @@ textarea {
 .filters input {
   max-width: 150px;
 }
+
+#editor input[type='checkbox'] {
+  width: auto;
+  margin-right: 8px;
+}
+fieldset {
+  min-width: 0;
+  border: 1px solid #d8e0eb;
+  border-radius: 10px;
+  margin: 16px 0;
+}
+.line {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+  align-items: end;
+  gap: 8px;
+  margin-bottom: 14px;
+}
+#grid > p,
+#grid > h3,
+#grid > details,
+#grid > a {
+  margin: 16px;
+  white-space: pre-wrap;
+}
+#grid pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}

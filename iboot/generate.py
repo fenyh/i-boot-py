@@ -5,7 +5,9 @@ import asyncio
 import json
 import re
 import shutil
+import subprocess
 from pathlib import Path
+from typing import Any
 from uuid import uuid4
 
 from alembic.config import Config
@@ -17,7 +19,9 @@ from .core.database import Database, Settings
 root = Path(__file__).resolve().parents[1]
 
 
-def project(target: Path, compare: bool) -> None:
+def project(target: Path, compare: bool, export: Path | None = None) -> None:
+    if export:
+        export.mkdir(parents=True, exist_ok=False)
     if not compare:
         target.mkdir(parents=True, exist_ok=True)
         if any(target.iterdir()):
@@ -53,6 +57,10 @@ def project(target: Path, compare: bool) -> None:
             if compare:
                 if not dest.exists() or path.read_bytes() != dest.read_bytes():
                     print(path.relative_to(root))
+                    if export:
+                        candidate = export / path.relative_to(root)
+                        candidate.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copyfile(path, candidate)
             else:
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(path, dest)
@@ -67,16 +75,24 @@ async def generate(args: argparse.Namespace, root: Path, db: Database) -> None:
         raise SystemExit("Descriptor already exists")
     async with db.sessions() as session:
         conn = await session.connection()
-        table = await conn.run_sync(lambda c: Table(args.table, MetaData(), autoload_with=c))
+        tables = {args.table}
+        if args.detail:
+            tables.add(args.detail.split(".")[0])
+        for option in args.field:
+            if "=lookup:" in option:
+                tables.add(option.split("=lookup:")[1].split(".")[0])
+        metadata = MetaData()
+        await conn.run_sync(lambda c: metadata.reflect(c, only=sorted(tables)))
+        table = metadata.tables[args.table]
     await asyncio.to_thread(write_descriptor, table, args, root, dest)
 
 
-def write_descriptor(table: Table, args: argparse.Namespace, root: Path, dest: Path) -> None:
+def describe(table: Table, foreign: str = "") -> dict[str, dict[str, Any]]:
     if list(table.primary_key.columns.keys()) != ["id"] or table.c.id.type.python_type is not int:
         raise SystemExit("Expected one integer primary key named id")
     fields = {}
     for column in table.columns:
-        if column.name == "id":
+        if column.name in {"id", foreign}:
             continue
         kind = {
             "str": "text",
@@ -93,7 +109,50 @@ def write_descriptor(table: Table, args: argparse.Namespace, root: Path, dest: P
             "type": kind,
             "nullable": column.nullable,
         }
-    for option in args.field:
+    return fields
+
+
+def write_descriptor(table: Table, args: argparse.Namespace, root: Path, dest: Path) -> None:
+    fields = describe(table)
+    detail_fields = {}
+    if args.detail:
+        child, _, foreign = args.detail.partition(".")
+        if (
+            not re.fullmatch(r"biz_[a-z0-9_]+", child)
+            or child == args.table
+            or not foreign
+            or child not in table.metadata.tables
+        ):
+            raise SystemExit("Expected biz_detail.foreign_key")
+        detail = table.metadata.tables[child]
+        if (
+            foreign == "id"
+            or foreign not in detail.c
+            or detail.c[foreign].type.python_type is not int
+        ):
+            raise SystemExit("Expected integer foreign key")
+        detail_fields = describe(detail, foreign)
+    options = list(args.field)
+    if getattr(args, "ai", None):
+        if not args.design:
+            raise SystemExit("--ai requires --design")
+        response = subprocess.run(
+            [args.ai],
+            input=json.dumps(
+                {
+                    "table": args.table,
+                    "fields": fields,
+                    "task": "Return JSON mapping columns to tree, range, image, attachment, dict:code or lookup:biz_table.label",
+                }
+            ),
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=True,
+        )
+        suggestions = json.loads(response.stdout)
+        options.extend(f"{k}={v}" for k, v in suggestions.items())
+    for option in options:
         name, sep, value = option.partition("=")
         if (
             not sep
@@ -103,10 +162,38 @@ def write_descriptor(table: Table, args: argparse.Namespace, root: Path, dest: P
             )
         ):
             raise SystemExit(f"Unexpected field option: {option}")
-        fields[name]["widget"] = value
+        field = fields[name]
+        if "widget" in field or (
+            value == "tree"
+            and (not field["nullable"] or any(f.get("widget") == "tree" for f in fields.values()))
+        ):
+            raise SystemExit(f"Invalid or duplicate binding: {name}")
+        if value.startswith(("tree", "lookup:")) and table.c[name].type.python_type is not int:
+            raise SystemExit("Relations require integer keys")
+        if value in {"image", "attachment"} and field["type"] != "text":
+            raise SystemExit("Upload references require text")
+        if value == "range" and field["type"] not in {"number", "date", "datetime-local"}:
+            raise SystemExit("Range requires a number or date")
+        if value.startswith("lookup:"):
+            target, label = value[7:].split(".")
+            other = table.metadata.tables.get(target)
+            if (
+                other is None
+                or "id" not in other.c
+                or label not in other.c
+                or other.c[label].type.python_type is not str
+            ):
+                raise SystemExit("Unknown lookup or non-text label")
+        field["widget"] = value
     if args.detail and not re.fullmatch(r"biz_[a-z0-9_]+\.[a-z][a-z0-9_]*", args.detail):
         raise SystemExit("Expected biz_detail.foreign_key")
-    spec = {"id": args.table, "title": args.title, "fields": fields, "detail": args.detail}
+    spec = {
+        "id": args.table,
+        "title": args.title,
+        "fields": fields,
+        "detail": args.detail,
+        "detail_fields": detail_fields,
+    }
     content = json.dumps(spec, indent=2, ensure_ascii=False) + "\n"
     if args.design:
         if args.design == "-":
@@ -153,18 +240,47 @@ def main() -> None:
     cli = argparse.ArgumentParser()
     commands = cli.add_subparsers(required=True, dest="command")
     for command in ("init", "upgrade"):
-        commands.add_parser(command).add_argument("target", type=Path)
+        parser = commands.add_parser(command)
+        parser.add_argument("target", type=Path)
+        if command == "init":
+            parser.add_argument("--type", choices=["admin", "api"], default="admin")
+            parser.add_argument("--no-admin-web", action="store_true")
+            parser.add_argument("--no-example", action="store_true")
+            parser.add_argument("--redis", action="store_true")
+        if command == "upgrade":
+            parser.add_argument("--export", type=Path)
     crud = commands.add_parser("crud")
     crud.add_argument("table")
     crud.add_argument("--title", required=True)
     crud.add_argument("--field", action="append", default=[])
     crud.add_argument("--detail")
+    crud.add_argument("--ai")
     crud.add_argument("--design", nargs="?", const="-")
     args = cli.parse_args()
     if args.command == "crud":
         asyncio.run(run_generator(args))
     else:
-        project(args.target, args.command == "upgrade")
+        project(args.target, args.command == "upgrade", getattr(args, "export", None))
+        if args.command == "init":
+            config = args.target / ".env.example"
+            sample = config.read_text()
+            for name, enabled in {
+                "API_ONLY": args.type == "api",
+                "ADMIN_WEB": not args.no_admin_web,
+                "PRODUCTS": not args.no_example,
+            }.items():
+                sample = re.sub(
+                    rf"^(?:# )?IBOOT_{name}=.*$",
+                    f"IBOOT_{name}={str(enabled).lower()}",
+                    sample,
+                    flags=re.MULTILINE,
+                )
+            if args.redis:
+                sample = sample.replace(
+                    "# IBOOT_REDIS_URL=redis://127.0.0.1:6379/0",
+                    "IBOOT_REDIS_URL=redis://127.0.0.1:6379/0",
+                )
+            config.write_text(sample)
 
 
 if __name__ == "__main__":

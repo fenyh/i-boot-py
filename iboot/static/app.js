@@ -49,14 +49,43 @@ async function api(path, method = 'GET', data) {
   }
   return result.data
 }
+async function encryptPassword(publicKey, password) {
+  const rsa = await crypto.subtle.importKey(
+    'spki',
+    Uint8Array.from(atob(publicKey), (c) => c.charCodeAt(0)),
+    { name: 'RSA-OAEP', hash: 'SHA-256' },
+    false,
+    ['wrapKey'],
+  )
+  const aes = await crypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, true, ['encrypt'])
+  const iv = crypto.getRandomValues(new Uint8Array(12))
+  const wrapped = await crypto.subtle.wrapKey('raw', aes, rsa, 'RSA-OAEP')
+  const ciphertext = await crypto.subtle.encrypt(
+    { name: 'AES-GCM', iv },
+    aes,
+    new TextEncoder().encode(password),
+  )
+  return [wrapped, iv, ciphertext]
+    .map((v) => btoa(String.fromCharCode(...new Uint8Array(v))))
+    .join('.')
+}
+
 async function challenge() {
-  puzzle = await api('auth/captcha')
+  puzzle = await api('auth/captcha?graphic=true')
   $('#puzzle').hidden = !puzzle
   $('#puzzle span').textContent = puzzle?.question || ''
+  if (puzzle?.image) {
+    const img = el('img')
+    img.src = puzzle.image
+    img.alt = puzzle.question
+    img.title = '点击刷新'
+    img.onclick = guard(challenge)
+    $('#puzzle span').replaceChildren(img)
+  }
   $('#puzzle input').value = ''
 }
 async function signOut() {
-  questions.length = 0
+  clearAssistant()
   sessionStorage.removeItem('token')
   $('dialog').close()
   $('main').hidden = true
@@ -71,6 +100,8 @@ $('#credentials').onsubmit = async (e) => {
   if (puzzle) body.challenge = puzzle.key
   else delete body.answer
   try {
+    const publicKey = await api('auth/key')
+    if (publicKey) body.password = await encryptPassword(publicKey, body.password)
     sessionStorage.token = (await api('auth/login', 'POST', body)).access_token
     $('#credentials output').textContent = ''
     e.target.reset()
@@ -100,6 +131,7 @@ const labels = {
   additional_roles: '附加角色',
   suspended_until: '停用至（本地时间）',
   username: '账号',
+  user_id: '用户编号',
   enabled: '启用',
   password: '密码',
   department_id: '部门',
@@ -145,6 +177,7 @@ async function start() {
     if (can(permission))
       pages.push({
         id,
+        rank: menu ? options.menus.indexOf(menu) : Infinity,
         title,
         fields: fields.split(' ').filter(Boolean),
         write: can(permission, 'write'),
@@ -193,6 +226,8 @@ async function start() {
       flat: true,
       upsert: true,
     })
+  const byRank = (a, b) => a.rank - b.rank
+  pages = pages.slice(0, ops).sort(byRank).concat(pages.slice(ops).sort(byRank))
   $('nav').replaceChildren()
   for (const [index, item] of pages.entries()) {
     if (index === 0 || index === ops)
@@ -208,6 +243,7 @@ async function start() {
 }
 async function navigate() {
   if ($('main').hidden) return
+  $('#clearAssistant')?.remove()
   current = pages.find((x) => x.id === location.hash.slice(1)) || pages[0]
   page = 1
   $('#search input').value = ''
@@ -244,6 +280,15 @@ async function navigate() {
     }
   }
   $('#search').append(filters)
+  if (current.id === 'assistant') {
+    const clear = el('button', '清空对话和 Key')
+    clear.id = 'clearAssistant'
+    clear.onclick = () => {
+      clearAssistant()
+      load()
+    }
+    $('.title').append(clear)
+  }
   await load()
 }
 window.onhashchange = guard(navigate)
@@ -252,19 +297,132 @@ $('#search').onsubmit = guard(async (e) => {
   page = 1
   await load()
 })
-$('#prev').onclick = guard(async () => {
-  page--
-  await load()
-})
-$('#next').onclick = guard(async () => {
-  page++
-  await load()
-})
+function hierarchy(rows, parent, exclude) {
+  const ids = new Set(rows.map((r) => r.id))
+  const children = new Map()
+  for (const row of rows) {
+    const key = ids.has(row[parent]) ? row[parent] : null
+    if (!children.has(key)) children.set(key, [])
+    children.get(key).push(row)
+  }
+  const ordered = []
+  function walk(id, depth) {
+    for (const row of children.get(id) || []) {
+      if (row.id === exclude) continue
+      ordered.push([row, depth])
+      walk(row.id, depth + 1)
+    }
+  }
+  walk(null, 0)
+  return ordered
+}
+
+function detailEditor(container, columns, rows) {
+  const box = el('fieldset')
+  box.append(el('legend', '明细'))
+  const lines = el('div')
+  const add = el('button', '添加明细')
+  add.type = 'button'
+  function append(row) {
+    const line = el('section', '', 'line')
+    if (row.id != null) line.dataset.id = row.id
+    for (const [name, column] of Object.entries(columns)) {
+      const label = el('label', column.title)
+      const input = el(column.type === 'boolean' ? 'select' : 'input')
+      if (column.type === 'boolean') {
+        if (column.nullable) input.add(new Option('无', ''))
+        input.add(new Option('是', 'true'))
+        input.add(new Option('否', 'false'))
+      } else {
+        input.type = column.type
+        input.step = 'any'
+      }
+      input.dataset.column = name
+      input.required = !column.nullable
+      input.value = row[name] ?? input.value
+      label.append(input)
+      line.append(label)
+    }
+    const remove = el('button', '移除')
+    remove.type = 'button'
+    remove.onclick = () => line.remove()
+    line.append(remove)
+    lines.append(line)
+  }
+  for (const row of rows) append(row)
+  add.onclick = () => append({})
+  box.append(lines, add)
+  container.append(box)
+  return () =>
+    Array.from(lines.children, (line) => {
+      const item = line.dataset.id ? { id: line.dataset.id } : {}
+      for (const field of line.querySelectorAll('[data-column]')) {
+        item[field.dataset.column] = field.value === '' ? null : field.value
+      }
+      return item
+    })
+}
+
+let assistantKey = '',
+  lastAnswer,
+  assistantPage = 1
+function clearAssistant() {
+  assistantKey = ''
+  questions.length = 0
+  lastAnswer = null
+  assistantPage = 1
+  $('#editor').reset()
+  $('#editor div').replaceChildren()
+}
+function showAnswer() {
+  if (!lastAnswer) return render([])
+  const { rows, plan, total, text, citations } = lastAnswer
+  const grid = $('#grid')
+  if (citations) {
+    grid.replaceChildren(el('p', text))
+    for (const cite of citations) {
+      const link = el('a', cite.title)
+      link.href = cite.url
+      link.target = '_blank'
+      link.rel = 'noopener noreferrer'
+      grid.append(link, el('br'))
+    }
+    $('.panel footer').hidden = true
+  } else {
+    render(rows)
+    const details = el('details')
+    details.append(
+      el('summary', '查看查询条件与统计口径'),
+      el('pre', JSON.stringify(plan, null, 2)),
+    )
+    grid.prepend(details)
+    $('.panel footer').hidden = false
+    $('.panel footer span').textContent = '共 ' + total + ' 条 · 第 ' + assistantPage + ' 页'
+    $('#prev').disabled = assistantPage === 1
+    $('#next').disabled = assistantPage * 10 >= total
+  }
+  grid.prepend(el('h3', lastAnswer.question))
+}
+
+async function turnPage(delta) {
+  if (current.id !== 'assistant') {
+    page += delta
+    return load()
+  }
+  const next = assistantPage + delta
+  const data = await api('assistant/query?page=' + next, 'POST', lastAnswer.plan)
+  if (current.id !== 'assistant' || !lastAnswer) return
+  lastAnswer = { ...data, question: lastAnswer.question }
+  assistantPage = next
+  showAnswer()
+}
+$('#prev').onclick = guard(() => turnPage(-1))
+$('#next').onclick = guard(() => turnPage(1))
 async function load() {
   const n = ++serial
   $('#grid').replaceChildren(el('div', '读取中…', 'empty'))
   $('.panel footer').hidden = true
-  if (current.id === 'assistant') return render([])
+  if (current.id === 'assistant') return showAnswer()
   const query = new URLSearchParams({
     pageIndex: page,
     pageSize: 15,
@@ -297,7 +455,9 @@ function render(rows) {
   const fields = Object.keys(rows[0])
   for (const f of fields) head.append(el('th', current.spec?.fields[f]?.title || labels[f] || f))
   head.append(el('th', '操作'))
-  for (const row of rows) {
+  const parent = fields.find((k) => current.spec?.fields[k]?.widget === 'tree')
+  const ordered = parent ? hierarchy(rows, parent) : rows.map((row) => [row, 0])
+  for (const [row, depth] of ordered) {
     const tr = body.insertRow()
     for (const f of fields) {
       const v = row[f],
@@ -336,6 +496,11 @@ function render(rows) {
         })
         cell.replaceChildren(show)
       }
+      if (parent && f === fields[0]) {
+        cell.style.paddingLeft = 14 + depth * 22 + 'px'
+        if (depth) cell.prepend('↳ ')
+      }
+      if (f === 'details' && current.spec?.detail) cell.textContent = v.length + ' 条明细'
       cell.title = cell.textContent
     }
     const tools = tr.insertCell()
@@ -364,6 +529,23 @@ function render(rows) {
       (current.id === 'roles' && row.name === 'admin')
     )
       continue
+    if (current.id === 'sessions' && can('users', 'write') && row.username !== profile.username) {
+      action('限时停用', async () => {
+        const minutes = prompt('停用时长（分钟）', '60')
+        if (minutes === null) return
+        if (!Number.isInteger(+minutes) || +minutes <= 0) throw new Error('请输入正整数')
+        const until = new Date(Date.now() + Number(minutes) * 60000).toISOString()
+        await api('users/' + row.user_id + '/suspension', 'PUT', { until })
+        await load()
+      })
+    }
+    if (current.id === 'users' && row.suspended_until)
+      action('解除停用', async () => {
+        await api(path + '/suspension', 'PUT', { until: null })
+        await load()
+      })
+    if (current.id === 'roles' && can('users') && can('users', 'write'))
+      action('成员', () => editMembers(row.name))
     if (current.fields.length && !current.upload) action('编辑', () => edit(row))
     if (current.id === 'jobs')
       action('执行一次', async () => notify((await api(path + '/run', 'POST')).result))
@@ -383,6 +565,57 @@ function render(rows) {
 }
 $('#cancel').onclick = () => $('dialog').close()
 $('#add').onclick = guard(() => edit())
+async function sendFile(file) {
+  const size = 2 * 1024 * 1024
+  if (file.size <= 5 * 1024 * 1024) {
+    const data = new FormData()
+    data.set('file', file)
+    return api('files', 'POST', data)
+  }
+  const key = await api('files/parts', 'POST', { name: file.name, size: file.size })
+  for (let i = 0; i * size < file.size; i++) {
+    const data = new FormData()
+    data.set('file', file.slice(i * size, (i + 1) * size))
+    await api('files/parts/' + key + '/' + i, 'PUT', data)
+  }
+  return api('files/parts/' + key + '/complete', 'POST', {})
+}
+async function editMembers(name) {
+  const path = 'roles/' + encodeURIComponent(name) + '/members'
+  const selected = await api(path)
+  const form = $('#editor')
+  $('#editor h2').textContent = name + ' · 角色成员'
+  $('#editor output').textContent = ''
+  const list = el('select')
+  list.multiple = true
+  list.size = 10
+  let page = 1,
+    users
+  do {
+    users = await api('users?pageSize=100&pageIndex=' + page++)
+    for (const u of users.list) {
+      const option = new Option(
+        u.username + (u.role === name ? '（主角色）' : ''),
+        u.id,
+        false,
+        selected.includes(u.id),
+      )
+      option.disabled = u.role === name
+      list.add(option)
+    }
+  } while (page <= users.pages)
+  $('#editor div').replaceChildren(list)
+  form.onsubmit = guard(async (e) => {
+    e.preventDefault()
+    await api(
+      path,
+      'PUT',
+      Array.from(list.selectedOptions, (o) => Number(o.value)),
+    )
+    $('dialog').close()
+  })
+  $('dialog').showModal()
+}
 async function choices(path) {
   let rows = [],
     page = 1,
@@ -400,8 +633,22 @@ async function edit(row) {
   container.replaceChildren()
   $('#editor output').textContent = ''
   $('#editor h2').textContent = item.title + ' · ' + (row ? '编辑' : $('#add').textContent)
+  let readDetails
+  if (item.id === 'assistant') {
+    for (const q of questions) container.append(el('p', q))
+    const label = el('label', '仅本次搜索互联网（只发送本条问题）')
+    const check = el('input')
+    check.type = 'checkbox'
+    check.name = 'web'
+    label.prepend(check)
+    container.append(label)
+  }
   for (const field of item.fields) {
     const spec = item.spec?.fields[field]
+    if (spec?.type === 'details') {
+      readDetails = detailEditor(container, spec.columns, row?.details || [])
+      continue
+    }
     const label = el('label', spec?.title || labels[field] || field)
     let options,
       type = spec?.type || 'text'
@@ -449,7 +696,10 @@ async function edit(row) {
     if (spec?.widget === 'tree') {
       const title = Object.keys(item.spec.fields).find((k) => item.spec.fields[k].type === 'text')
       const parents = (await api(item.path)).list
-      options = parents.filter((x) => x.id !== row?.id).map((x) => [x.id, x[title] ?? x.id])
+      options = hierarchy(parents, field, row?.id).map(([x, d]) => [
+        x.id,
+        '　'.repeat(d) + (x[title] ?? x.id),
+      ])
     }
     const input = el(
       options ? 'select' : ['value', 'question', 'details'].includes(field) ? 'textarea' : 'input',
@@ -461,8 +711,11 @@ async function edit(row) {
       for (const [v, t] of options)
         input.add(new Option(t, v, false, input.multiple && row?.[field]?.includes(v)))
     } else if (input.tagName === 'INPUT') input.type = type
-    if (type === 'number') input.step = 'any'
-    if (spec?.nullable && options) input.add(new Option('无', ''), 0)
+    if (type === 'number' || type === 'datetime-local') input.step = 'any'
+    if (spec?.nullable && options) {
+      input.add(new Option('无', ''), 0)
+      if (row?.[field] == null) input.value = ''
+    }
     if (
       row &&
       (item.upsert || item.id === 'users') &&
@@ -471,9 +724,11 @@ async function edit(row) {
       input.readOnly = true
     if (!input.multiple && type !== 'file')
       input.value =
-        (field === 'details' ? JSON.stringify(row?.details || [], null, 2) : row?.[field]) ??
+        row?.[field] ??
         { enabled: true, position: 0, role: 'viewer', requests: 10, seconds: 60 }[field] ??
         input.value
+    if (item.id === 'assistant' && field === 'key') input.value = assistantKey
+    if (spec && !spec.nullable) input.required = true
     if (field === 'password' && row) input.placeholder = '留空保留原密码'
     if (field === 'suspended_until' && row?.suspended_until) {
       const d = new Date(row[field])
@@ -484,9 +739,7 @@ async function edit(row) {
       picker.type = 'file'
       if (spec.widget === 'image') picker.accept = 'image/*'
       picker.onchange = guard(async () => {
-        const upload = new FormData()
-        upload.set('file', picker.files[0])
-        input.value = 'files/' + (await api('files', 'POST', upload)).id
+        input.value = 'files/' + (await sendFile(picker.files[0])).id
       })
       label.append(picker)
     }
@@ -508,20 +761,32 @@ async function edit(row) {
           (key.endsWith('_id') || key === 'password' || item.spec?.fields[key]?.nullable)
         )
           payload[key] = null
-        else if (key === 'details') payload[key] = JSON.parse(payload[key] || '[]')
+        else if (key === 'details' && readDetails) payload.details = readDetails()
       }
       if (item.id === 'assistant') {
-        render(await api(item.path, 'POST', { ...payload, history: questions }))
-        questions.push(payload.question)
-        if (questions.length > 3) questions.shift()
+        const { question, key, web } = payload
+        const result = web
+          ? await api('assistant/search', 'POST', { question, key })
+          : await api('assistant/query', 'POST', { question, key, history: questions })
+        assistantKey = key
+        lastAnswer = { ...result, question }
+        assistantPage = 1
+        if (!web) {
+          questions.push(question)
+          if (questions.length > 3) questions.shift()
+        }
+        showAnswer()
         form.reset()
       } else {
-        const update = row && !item.upsert
-        await api(
-          item.path + (update ? '/' + encodeURIComponent(row.id ?? row.name) : ''),
-          update ? 'PUT' : 'POST',
-          item.upload ? data : payload,
-        )
+        if (item.upload) await sendFile(data.get('file'))
+        else {
+          const update = row && !item.upsert
+          await api(
+            item.path + (update ? '/' + encodeURIComponent(row.id ?? row.name) : ''),
+            update ? 'PUT' : 'POST',
+            payload,
+          )
+        }
         await load()
       }
       $('dialog').close()

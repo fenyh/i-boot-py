@@ -119,3 +119,21 @@ class Challenge(Base):
     key: Mapped[str] = mapped_column(primary_key=True)
     answer: Mapped[int]
     expires: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class UploadSession(Base):
+    __tablename__ = "upload_sessions"
+    key: Mapped[str] = mapped_column(primary_key=True)
+    owner_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"))
+    name: Mapped[str]
+    size: Mapped[int]
+    expires: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class UploadPart(Base):
+    __tablename__ = "upload_parts"
+    key: Mapped[str] = mapped_column(
+        ForeignKey("upload_sessions.key", ondelete="CASCADE"), primary_key=True
+    )
+    number: Mapped[int] = mapped_column(primary_key=True)
+    content: Mapped[bytes] = mapped_column(LargeBinary)
