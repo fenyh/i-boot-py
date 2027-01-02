@@ -1,10 +1,9 @@
 from datetime import datetime
-from decimal import Decimal
 
-from sqlalchemy import CheckConstraint, DateTime, ForeignKey, Numeric, String
+from sqlalchemy import DateTime, ForeignKey, Identity, LargeBinary, String, UniqueConstraint, func
 from sqlalchemy.orm import Mapped, mapped_column
 
-from .db import Base
+from iboot.core.database import Base
 
 
 class Role(Base):
@@ -22,28 +21,101 @@ class Grant(Base):
     permission: Mapped[str] = mapped_column(String(80), primary_key=True)
 
 
+class Membership(Base):
+    __tablename__ = "memberships"
+    user_id: Mapped[int] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), primary_key=True
+    )
+    role: Mapped[str] = mapped_column(ForeignKey("roles.name"), primary_key=True)
+
+
 class User(Base):
     __tablename__ = "users"
 
     id: Mapped[int] = mapped_column(primary_key=True)
     username: Mapped[str] = mapped_column(String(64), unique=True)
     password_hash: Mapped[str]
+    suspended_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    enabled: Mapped[bool] = mapped_column(server_default="true")
+    department_id: Mapped[int | None] = mapped_column(
+        ForeignKey("catalog.id", name="fk_department")
+    )
+    post_id: Mapped[int | None] = mapped_column(ForeignKey("catalog.id", name="fk_post"))
     role: Mapped[str] = mapped_column(ForeignKey("roles.name"))
 
 
 class LoginSession(Base):
     __tablename__ = "login_sessions"
+    __table_args__ = (UniqueConstraint("id", name="uq_session_id"),)
 
+    id: Mapped[int] = mapped_column(Identity())
     digest: Mapped[str] = mapped_column(String(64), primary_key=True)
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
 
 
-class Product(Base):
-    __tablename__ = "products"
-    __table_args__ = (CheckConstraint("price >= 0", name="ck_products_price"),)
-
+class Catalog(Base):
+    __tablename__ = "catalog"
+    __table_args__ = (UniqueConstraint("kind", "code", name="uq_catalog_code"),)
     id: Mapped[int] = mapped_column(primary_key=True)
-    sku: Mapped[str] = mapped_column(String(48), unique=True)
+    kind: Mapped[str] = mapped_column(String(24))
+    code: Mapped[str] = mapped_column(String(80))
     name: Mapped[str] = mapped_column(String(120))
-    price: Mapped[Decimal] = mapped_column(Numeric(12, 2))
+    value: Mapped[str]
+    parent_id: Mapped[int | None] = mapped_column(ForeignKey("catalog.id"))
+    enabled: Mapped[bool]
+    position: Mapped[int]
+
+
+class Audit(Base):
+    __tablename__ = "audit"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    created: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    username: Mapped[str]
+    action: Mapped[str]
+    status: Mapped[int]
+    trace: Mapped[str] = mapped_column(index=True)
+
+
+class Upload(Base):
+    __tablename__ = "uploads"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    name: Mapped[str]
+    owner: Mapped[str]
+    content: Mapped[bytes] = mapped_column(LargeBinary, deferred=True)
+    size: Mapped[int]
+
+
+class Job(Base):
+    __tablename__ = "jobs"
+    name: Mapped[str] = mapped_column(primary_key=True)
+    cron: Mapped[str]
+    description: Mapped[str]
+    parameter: Mapped[str]
+    enabled: Mapped[bool]
+
+
+class Run(Base):
+    __tablename__ = "job_runs"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    name: Mapped[str]
+    started: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    success: Mapped[bool]
+    result: Mapped[str]
+
+
+class Rule(Base):
+    __tablename__ = "rules"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    resource: Mapped[str] = mapped_column(unique=True)
+    mode: Mapped[str]
+    requests: Mapped[int]
+    seconds: Mapped[int]
+    enabled: Mapped[bool]
+
+
+class Challenge(Base):
+    __tablename__ = "challenges"
+    key: Mapped[str] = mapped_column(primary_key=True)
+    answer: Mapped[int]
+    expires: Mapped[datetime] = mapped_column(DateTime(timezone=True))

@@ -1,15 +1,18 @@
 from decimal import Decimal
 from typing import Annotated
 
-from fastapi import APIRouter, Path, Query
-from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import func, select
+from fastapi import APIRouter, Path
+from pydantic import BaseModel, ConfigDict, Field, field_serializer
+from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
+from iboot.core.database import Session, constraint_name
+from iboot.core.errors import Error
+from iboot.core.http import Problem, Result, errors
+from iboot.core.pagination import Page, Paging, paginate
+
 from .auth import require
-from .db import Session
-from .http import Problem, Result, errors
-from .models import Product
+from .product_model import Product
 
 READ = "product:read"
 WRITE = "product:write"
@@ -27,19 +30,15 @@ class ProductInput(BaseModel):
 class ProductView(ProductInput):
     id: int
 
-
-class Page[T](BaseModel):
-    page_index: int = Field(serialization_alias="pageIndex")
-    page_size: int = Field(serialization_alias="pageSize")
-    size: int
-    pages: int
-    list: list[T]
+    @field_serializer("price")
+    def format_price(self, value: Decimal) -> str:
+        return format(value, ".2f")
 
 
 async def find_product(session: Session, product_id: int) -> Product:
     row = await session.get(Product, product_id)
     if row is None:
-        raise Problem(404, 40401, "Product not found")
+        raise Problem(Error.PRODUCT_NOT_FOUND, "Product not found")
     return row
 
 
@@ -47,8 +46,8 @@ async def save(session: Session, row: Product) -> Result[ProductView]:
     try:
         await session.flush()
     except IntegrityError as exc:
-        if exc.orig and getattr(exc.orig.__cause__, "constraint_name", None) == "products_sku_key":
-            raise Problem(409, 40901, "SKU already exists") from exc
+        if constraint_name(exc) == "uq_products_sku":
+            raise Problem(Error.SKU_EXISTS, "SKU already exists") from exc
         raise
     return Result(data=ProductView.model_validate(row, from_attributes=True))
 
@@ -61,28 +60,11 @@ async def create(body: ProductInput, session: Session) -> Result[ProductView]:
 
 
 @router.get("", dependencies=[require(READ)])
-async def search(
-    session: Session,
-    name: Annotated[str, Query(max_length=120, pattern=r"^[^\x00]*$")] = "",
-    page_index: Annotated[int, Query(alias="pageIndex", ge=1, le=1000000)] = 1,
-    page_size: Annotated[int, Query(alias="pageSize", ge=1, le=100)] = 20,
-) -> Result[Page[ProductView]]:
-    query = select(Product)
-    if name:
-        query = query.where(Product.name.icontains(name, autoescape=True))
-    total = (await session.execute(select(func.count()).select_from(query.subquery()))).scalar_one()
-    rows = await session.scalars(
-        query.order_by(Product.id).offset((page_index - 1) * page_size).limit(page_size)
-    )
-    return Result(
-        data=Page(
-            page_index=page_index,
-            page_size=page_size,
-            size=total,
-            pages=(total + page_size - 1) // page_size,
-            list=[ProductView.model_validate(row, from_attributes=True) for row in rows],
-        )
-    )
+async def search(session: Session, params: Paging) -> Result[Page[ProductView]]:
+    query = select(Product).order_by(Product.id)
+    if params.name:
+        query = query.where(Product.name.icontains(params.name, autoescape=True))
+    return Result(data=await paginate(session, query, params, ProductView))
 
 
 @router.get("/{product_id}", responses=errors(404), dependencies=[require(READ)])

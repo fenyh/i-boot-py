@@ -1,0 +1,123 @@
+from enum import StrEnum
+
+from fastapi import APIRouter, params
+from pydantic import BaseModel, ConfigDict, Field
+from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
+
+from iboot.core.database import Session
+from iboot.core.errors import Error
+from iboot.core.http import Problem, Result, errors
+from iboot.core.pagination import Page, Paging, paginate
+from iboot.models import Catalog, Grant
+
+from .auth import Current, permissions
+
+router = APIRouter(prefix="/catalog", tags=["Configuration"], responses=errors(401, 403, 404, 409))
+
+
+class Kind(StrEnum):
+    menus = "menus"
+    departments = "departments"
+    posts = "posts"
+    areas = "areas"
+    dictionaries = "dictionaries"
+    entries = "entries"
+    parameters = "parameters"
+    notices = "notices"
+
+
+class Record(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
+    code: str = Field(min_length=1, max_length=80, pattern=r"^[\w.:-]+$")
+    name: str = Field(min_length=1, max_length=120)
+    value: str = Field("", max_length=10000)
+    parent_id: int | None = Field(None, gt=0, le=2147483647)
+    enabled: bool = True
+    position: int = Field(0, ge=0, le=1000000)
+
+
+class View(Record):
+    id: int
+
+
+def access(action: str) -> params.Depends:
+    async def check(kind: Kind, user: Current, session: Session) -> None:
+        if kind == Kind.menus and user.role != "admin":
+            raise Problem(Error.FORBIDDEN, "Administrator required")
+        if not await session.scalar(
+            permissions(user).where(Grant.permission == f"{kind}:{action}")
+        ):
+            raise Problem(Error.FORBIDDEN, "Permission denied")
+
+    return params.Depends(check, scope="function")
+
+
+async def lookup(session: Session, kind: Kind, key: int) -> Catalog:
+    row = await session.get(Catalog, key)
+    if row is None or row.kind != kind:
+        raise Problem(Error.CATALOG_NOT_FOUND, "Catalog record not found")
+    return row
+
+
+async def validate_parent(
+    session: Session, kind: Kind, body: Record, key: int | None = None
+) -> None:
+    if kind == Kind.entries:
+        if not body.parent_id:
+            raise Problem(Error.INVALID_PARENT, "Choose a dictionary")
+        await lookup(session, Kind.dictionaries, body.parent_id)
+        return
+    parent = body.parent_id
+    if parent and kind not in {Kind.menus, Kind.departments, Kind.areas}:
+        raise Problem(Error.INVALID_PARENT, "This catalog has no hierarchy")
+    while parent:
+        if parent == key:
+            raise Problem(Error.CYCLE, "Hierarchy cycle")
+        parent = (await lookup(session, kind, parent)).parent_id
+
+
+@router.get("/{kind}", dependencies=[access("read")])
+async def records(kind: Kind, session: Session, params: Paging) -> Result[Page[View]]:
+    query = select(Catalog).where(Catalog.kind == kind).order_by(Catalog.position, Catalog.id)
+    if params.name:
+        query = query.where(
+            Catalog.name.icontains(params.name, autoescape=True)
+            | Catalog.code.icontains(params.name, autoescape=True)
+        )
+    return Result(data=await paginate(session, query, params, View))
+
+
+async def save(session: Session, row: Catalog) -> Result[View]:
+    try:
+        await session.flush()
+    except IntegrityError as exc:
+        raise Problem(Error.DUPLICATE, "Duplicate code or invalid parent") from exc
+    return Result(data=View.model_validate(row, from_attributes=True))
+
+
+@router.post("/{kind}", dependencies=[access("write")], status_code=201)
+async def create(kind: Kind, body: Record, session: Session) -> Result[View]:
+    await validate_parent(session, kind, body)
+    row = Catalog(kind=kind, **body.model_dump())
+    session.add(row)
+    return await save(session, row)
+
+
+@router.put("/{kind}/{key}", dependencies=[access("write")])
+async def replace(kind: Kind, key: int, body: Record, session: Session) -> Result[View]:
+    row = await lookup(session, kind, key)
+    await validate_parent(session, kind, body, key)
+    for field, value in body.model_dump().items():
+        setattr(row, field, value)
+    return await save(session, row)
+
+
+@router.delete("/{kind}/{key}", dependencies=[access("write")])
+async def remove(kind: Kind, key: int, session: Session) -> Result[None]:
+    await session.delete(await lookup(session, kind, key))
+    try:
+        await session.flush()
+    except IntegrityError as exc:
+        raise Problem(Error.IN_USE, "Record is still referenced") from exc
+    return Result(data=None)

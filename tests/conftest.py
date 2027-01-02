@@ -8,7 +8,7 @@ from pydantic import SecretStr
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from iboot.cli import create_user
-from iboot.db import Database, Settings
+from iboot.core.database import Database, Settings
 from iboot.main import create_app
 
 PASSWORD = "test-only-password"
@@ -17,7 +17,19 @@ PASSWORD = "test-only-password"
 @pytest.fixture
 async def app() -> AsyncIterator[FastAPI]:
     url = os.environ["IBOOT_TEST_DATABASE_URL"]
-    app = create_app(Settings(database_url=SecretStr(url)))
+    app = create_app(
+        Settings(
+            database_url=SecretStr(url),
+            assistant_url="http://127.0.0.1",
+            redis_url=SecretStr(os.environ["IBOOT_TEST_REDIS_URL"])
+            if os.getenv("IBOOT_TEST_REDIS_URL")
+            else None,
+            upload=True,
+            rules=True,
+            scheduler=False,
+            captcha=False,
+        )
+    )
     async with app.router.lifespan_context(app):
         db: Database = app.state.db
         # Request commits release savepoints. The outer transaction rolls back each test.
@@ -49,3 +61,19 @@ async def admin(app: FastAPI, client: AsyncClient) -> AsyncClient:
     assert response.status_code == 200
     client.headers["Authorization"] = "Bearer " + response.json()["data"]["access_token"]
     return client
+
+
+@pytest.fixture
+async def live() -> AsyncIterator[FastAPI]:
+    app = create_app(
+        Settings(
+            database_url=SecretStr(os.environ["IBOOT_TEST_DATABASE_URL"]),
+            pool_size=1,
+            max_overflow=0,
+            pool_timeout=1,
+            rules=True,
+            upload=True,
+        )
+    )
+    async with app.router.lifespan_context(app):
+        yield app

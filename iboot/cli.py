@@ -2,27 +2,20 @@ import argparse
 import asyncio
 import getpass
 import os
-import re
 
-from anyio import to_thread
+from pydantic import TypeAdapter, ValidationError
 from sqlalchemy.dialects.postgresql import insert
 
-from .auth import hasher
-from .db import Database, Settings
-from .models import Grant, Role, User
-from .products import READ, WRITE
+from iboot.core.database import Database, Settings
+from iboot.core.security import Username, hash_password
+from iboot.models import User
 
-ROLES = {"admin": [READ, WRITE], "viewer": [READ]}
+ROLES = ("admin", "viewer")
 
 
 async def create_user(db: Database, username: str, password: str, role: str) -> bool:
-    encoded = await to_thread.run_sync(hasher.hash, password)
+    encoded = await hash_password(password)
     async with db.sessions.begin() as session:
-        new_role = await session.scalar(
-            insert(Role).values(name=role).on_conflict_do_nothing().returning(Role.name)
-        )
-        if new_role:
-            session.add_all(Grant(role=role, permission=p) for p in ROLES[role])
         user_id = await session.scalar(
             insert(User)
             .values(username=username, password_hash=encoded, role=role)
@@ -37,7 +30,9 @@ async def main() -> None:
     parser.add_argument("username")
     parser.add_argument("--role", choices=ROLES, default="viewer")
     args = parser.parse_args()
-    if not re.fullmatch(r"[\w.-]{1,64}", args.username):
+    try:
+        TypeAdapter(Username).validate_python(args.username)
+    except ValidationError:
         parser.error("Use 1-64 letters, digits, underscores, dots or hyphens")
     password = os.environ.get("IBOOT_NEW_PASSWORD") or getpass.getpass("New password: ")
     if not 12 <= len(password) <= 256:

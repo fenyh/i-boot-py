@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <link rel="icon" href="data:," />
+    <title>i-boot · 管理工作台</title>
+    <link rel="stylesheet" href="/admin/style.css" />
+  </head>
+  <body>
+    <section id="login">
+      <form id="credentials">
+        <strong class="brand"><i>i</i> i-boot <small>PY</small></strong>
+        <h1>登录管理工作台</h1>
+        <p>使用管理员分配的账号登录</p>
+        <label>用户名<input name="username" autocomplete="username" required autofocus /></label>
+        <label
+          >密码<input name="password" type="password" autocomplete="current-password" required
+        /></label>
+        <label id="puzzle" hidden><span></span><input name="answer" type="number" /></label>
+        <button class="primary">登录</button><output></output>
+      </form>
+    </section>
+    <main hidden>
+      <aside>
+        <strong class="brand"><i>i</i> i-boot <small>PY</small></strong>
+        <nav></nav>
+        <a href="/docs" target="_blank">接口文档 ↗</a>
+      </aside>
+      <article>
+        <header>
+          <button id="toggle">☰</button><span>管理工作台</span><b id="account"></b
+          ><button id="logout">退出</button>
+        </header>
+        <div class="workspace">
+          <div class="title">
+            <h1></h1>
+            <button class="primary" id="add">＋ 新增</button>
+          </div>
+          <section class="panel">
+            <form id="search">
+              <input placeholder="输入关键词" aria-label="关键词" /><button>查询</button>
+            </form>
+            <div id="grid"></div>
+            <footer>
+              <span></span><button id="prev">上一页</button><button id="next">下一页</button>
+            </footer>
+          </section>
+        </div>
+      </article>
+    </main>
+    <dialog>
+      <form id="editor">
+        <h2></h2>
+        <div></div>
+        <output></output>
+        <footer>
+          <button type="button" id="cancel">取消</button><button class="primary">保存</button>
+        </footer>
+      </form>
+    </dialog>
+    <div id="toast" role="status" hidden></div>
+    <script type="module" src="/admin/app.js"></script>
+  </body>
+</html>

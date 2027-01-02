@@ -5,8 +5,9 @@ from httpx import AsyncClient
 from sqlalchemy import select, update
 
 from iboot.cli import create_user
-from iboot.db import Database, Session
-from iboot.models import LoginSession, Product
+from iboot.core.database import Database, Session
+from iboot.models import LoginSession
+from iboot.modules.product_model import Product
 from tests.conftest import PASSWORD
 
 ITEM = {"sku": "P01", "name": "100% Cotton", "price": "19.90"}

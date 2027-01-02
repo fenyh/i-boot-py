@@ -2,9 +2,11 @@
 
 [![CI](https://github.com/fenyh/i-boot-py/actions/workflows/ci.yml/badge.svg)](https://github.com/fenyh/i-boot-py/actions/workflows/ci.yml) · [Apache-2.0](LICENSE) · [贡献指南](CONTRIBUTING.md)
 
-**用 FastAPI 和 PostgreSQL 开发异步管理接口。** 从一条商品记录开始，跑通登录、权限校验、事务写入、分页查询和错误追踪。
+**0.2.0 · Python 3.13 / 3.14 · FastAPI · SQLAlchemy 2 · PostgreSQL**
 
-借鉴 [i-boot4](https://github.com/fenyh/i-boot4) 的响应和分页约定。这个仓库是独立的 Python 后端起点，使用自己的数据库和路由。首版不含 Vue 管理台、代码生成器或任务调度。
+参考 [i-boot4](https://github.com/fenyh/i-boot4) 的异步管理系统脚手架。登录后可以直接管理用户、角色、部门、岗位、菜单、区域、字典、系统参数和公告；从已有业务表生成接口、管理表单和权限迁移。管理台由 FastAPI 同源提供，无需前端构建。
+
+[从表生成页面](docs/开发与生成.md) · [配置和部署](docs/部署.md) · [版本记录](CHANGELOG.md) · [安全反馈](SECURITY.md)
 
 ## 本地启动
 
@@ -23,7 +25,7 @@ uv run uvicorn iboot.main:create_app --factory --reload
 
 创建账号时终端会提示输入 12–256 位密码。没有默认账号。已有 PostgreSQL 的项目可跳过 Compose，修改 `.env` 中的 `IBOOT_DATABASE_URL`，使用 `postgresql+asyncpg://` 连接独立的空数据库。
 
-打开 [Swagger UI](http://127.0.0.1:8000/docs)：
+访问 [管理台](http://127.0.0.1:8000/admin/)，用刚创建的账号登录，在「商品管理」中新增并搜索商品。也可以打开 [Swagger UI](http://127.0.0.1:8000/docs)：
 
 1. 在 `POST /api/auth/login` 提交用户名和密码，复制返回的 `data.access_token`。
 2. 点击 **Authorize**，只粘贴令牌。调用 `GET /api/auth/me` 查看角色和权限。
@@ -66,23 +68,15 @@ HTTP 状态表示请求结果，业务成功码为 200。分页的 `size` 是符
 | 42200 | 入参错误，`data` 包含字段路径和错误类型 |
 | 50000 / 50300 | 未处理的服务错误 / 健康检查无法连接数据库 |
 
-## 新增业务
+## 管理与运维
 
-以 [商品模块](iboot/products.py) 为例。路由声明 `Result[T]`，FastAPI 直接生成对应的 OpenAPI 模型。可预期的业务错误抛出 `Problem`，其余异常交给[统一处理器](iboot/http.py)。
+- 用户权限取主角色和附加角色的并集。管理员可限时停用账号、撤销在线会话、查看登录及操作日志。菜单控制显示，接口独立鉴权。
+- 任务支持五段 UTC Cron、参数、下次执行时间预览、手动执行和记录查询。自动执行需要单独开启。
+- 文件、验证码、流控和模型助手按需启用。全局限流需要 Redis。配置见[部署说明](docs/部署.md)。
+- [业务生成器](docs/开发与生成.md)支持树形父子关系、字典、关联选项、范围过滤、图片、附件和主从表。复杂业务可参考[商品模块](iboot/modules/products.py)直接编写路由。
 
-- 在 [models.py](iboot/models.py) 添加 ORM 模型，用 Alembic 生成并审查迁移。
-- 在业务模块声明输入、输出和路由，使用 `require(...)` 绑定权限，在 [main.py](iboot/main.py) 注册路由。新权限需要同时更新 CLI 初始角色和已有角色的迁移。
-- 通过 [Session](iboot/db.py) 注入请求事务。在业务代码里用 `flush()` 获取主键或检查约束，提交和回滚由依赖统一处理。并发任务各自使用独立会话。
-- 参考 [集成测试](tests/test_api.py)，覆盖有权限与无权限两条路径。
+## 从 0.1 升级
 
-## 部署
+备份 PostgreSQL，停止旧服务，更新代码后运行 `uv sync --locked`、`uv run alembic upgrade head` 和 `uv run alembic check`，再启动新服务。迁移保留原账号、会话及商品，为内置角色初始化权限。若曾手动调整内置角色，请核对权限。Python 模块路径变更见[版本记录](CHANGELOG.md)。
 
-在独立环境注入数据库连接串和 `IBOOT_SESSION_HOURS`（默认 8 小时）。示例数据库密码仅供本机开发。先运行一次迁移，再启动服务：
-
-```bash
-uv sync --locked --no-dev
-.venv/bin/alembic upgrade head
-.venv/bin/uvicorn iboot.main:create_app --factory --host 127.0.0.1 --port 8000
-```
-
-在反向代理配置 HTTPS 和登录限流。每个进程独立持有连接池，密码校验使用 Argon2 和受并发限制的工作线程。数据库仅保存令牌摘要；退出登录立即撤销当前令牌，后续登录清理该用户的过期会话。非交互创建账号可向 CLI 进程单独注入 `IBOOT_NEW_PASSWORD`。
+本项目使用独立的数据库结构、管理台和路由，不能直接连接 i-boot4 的库。两者的功能边界见[开发说明](docs/开发与生成.md)。

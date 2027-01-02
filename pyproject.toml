@@ -1,10 +1,16 @@
 [project]
 name = "i-boot-py"
-version = "0.1.0"
+version = "0.2.0"
 description = "Async FastAPI starter with PostgreSQL, scoped permissions and typed responses"
 requires-python = ">=3.13,<3.15"
 license = "Apache-2.0"
 dependencies = [
+    "redis>=6,<9",
+    "apscheduler>=3.11,<4",
+    "python-multipart>=0.0.20",
+    "httpx>=0.28,<1",
+    "pydantic>=2.10,<3",
+    "starlette>=0.49,<2",
     "fastapi>=0.121,<1",
     "uvicorn>=0.35,<1",
     "sqlalchemy[asyncio]>=2.0.40,<2.1",
@@ -16,7 +22,7 @@ dependencies = [
 ]
 
 [dependency-groups]
-dev = ["httpx>=0.28", "pytest>=9", "pytest-asyncio>=1", "ruff>=0.14", "mypy>=1.18", "pytest-cov>=7"]
+dev = ["pytest>=9", "pytest-asyncio>=1", "ruff>=0.14", "mypy>=1.18", "pytest-cov>=7"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
@@ -35,3 +41,7 @@ ignore = ["B008"]
 [tool.mypy]
 strict = true
 plugins = ["pydantic.mypy"]
+
+[[tool.mypy.overrides]]
+module = ["asyncpg.*", "asyncpg", "apscheduler.*"]
+ignore_missing_imports = true

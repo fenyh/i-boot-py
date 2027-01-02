@@ -10,3 +10,5 @@ htmlcov/
 .idea/
 .vscode/
 .venv314/
+.playwright-cli/
+output/

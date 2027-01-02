@@ -10,6 +10,9 @@ jobs:
       matrix:
         python: ["3.13", "3.14"]
     services:
+      redis:
+        image: redis:7-alpine
+        ports: ["6379:6379"]
       postgres:
         image: postgres:18
         env:
@@ -19,10 +22,11 @@ jobs:
           --health-cmd "pg_isready -U postgres"
           --health-interval 3s --health-timeout 5s --health-retries 10
     env:
+      IBOOT_TEST_REDIS_URL: redis://localhost:6379/11
       UV_PYTHON: ${{ matrix.python }}
       IBOOT_DATABASE_URL: postgresql+asyncpg://postgres:ci-only@localhost:5432/postgres
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - uses: astral-sh/setup-uv@v7
         with:
           version: "0.11.6"
@@ -30,7 +34,9 @@ jobs:
       - run: uv run ruff check .
       - run: uv run ruff format --check .
       - run: uv run mypy iboot tests
+      - run: node --check iboot/static/app.js
       - run: uv run alembic upgrade head
       - run: uv run alembic check
-      - run: IBOOT_TEST_DATABASE_URL="$IBOOT_DATABASE_URL" uv run pytest --cov=iboot
+      - run: IBOOT_TEST_DATABASE_URL="$IBOOT_DATABASE_URL" uv run pytest --cov=iboot --cov-fail-under=80
       - run: uv run alembic downgrade base
+      - run: uv run alembic upgrade head
