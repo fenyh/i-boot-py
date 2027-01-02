@@ -14,9 +14,9 @@ export function renderTable(rows, current, labels, guard, actions) {
   const table = el('table'),
     head = table.createTHead().insertRow(),
     body = table.createTBody()
-  const fields = Object.keys(rows[0])
+  const fields = Object.keys(rows[0]).filter(f => !current.path.startsWith('catalog/') || f === 'id' || current.fields.includes(f))
   for (const f of fields) head.append(el('th', current.spec?.fields[f]?.title || labels[f] || f))
-  head.append(el('th', '操作'))
+  if (current.id !== 'metrics') head.append(el('th', '操作'))
   const parent = fields.find((k) => current.spec?.fields[k]?.widget === 'tree')
   const ordered = parent ? hierarchy(rows, parent) : rows.map((row) => [row, 0])
   for (const [row, depth] of ordered) {
@@ -32,7 +32,7 @@ export function renderTable(rows, current, labels, guard, actions) {
             : typeof v === 'object' && v
               ? JSON.stringify(v)
               : (v ?? '—')
-      if (current.id === 'users' && f === 'suspended_until' && v)
+      if (current.id === 'users' && ['last_login_at', 'suspended_until'].includes(f) && v)
         cell.textContent = new Date(v).toLocaleString()
       const spec = current.spec?.fields[f]
       if (spec?.options)
@@ -41,7 +41,7 @@ export function renderTable(rows, current, labels, guard, actions) {
       if (['image', 'attachment'].includes(spec?.widget) && /^files\/\d+$/.test(v)) {
         const show = el('button', spec.widget === 'image' ? '预览' : '下载')
         show.onclick = guard(async () => {
-          const blob = await api(v)
+          const blob = await api(current.path + '/' + row.id + '/attachment/' + f)
           const url = URL.createObjectURL(blob)
           if (spec.widget === 'image') {
             const img = el('img')
@@ -62,9 +62,10 @@ export function renderTable(rows, current, labels, guard, actions) {
         cell.style.paddingLeft = 14 + depth * 22 + 'px'
         if (depth) cell.prepend('↳ ')
       }
-      if (f === 'details' && current.spec?.detail) cell.textContent = v.length + ' 条明细'
+      if (f === 'details' && current.spec?.detail) cell.textContent = v + ' 条明细'
       cell.title = cell.textContent
     }
+    if (current.id === 'metrics') continue
     const tools = tr.insertCell()
     const action = (title, fn, cls = '') => {
       const btn = el('button', title, cls)

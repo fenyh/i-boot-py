@@ -12,3 +12,4 @@ htmlcov/
 .venv314/
 .playwright-cli/
 output/
+uploads/

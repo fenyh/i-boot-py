@@ -24,6 +24,14 @@ async def test_multipart(admin: AsyncClient) -> None:
     assert (await admin.post(url + "/complete")).status_code == 404
 
 
+async def test_upload_content_length_limit(admin: AsyncClient, app: FastAPI) -> None:
+    app.state.db.settings.upload_max_bytes = 10
+    response = await admin.post(
+        "/api/files", content=b"01234567890", headers={"content-type": "application/octet-stream"}
+    )
+    assert response.status_code == 413
+
+
 async def test_members_and_hidden_grants(admin: AsyncClient, app: FastAPI) -> None:
     role = {"name": "staff", "permissions": ["files:read", "notices:read"]}
     assert (await admin.post("/api/roles", json=role)).is_success
@@ -40,7 +48,7 @@ async def test_members_and_hidden_grants(admin: AsyncClient, app: FastAPI) -> No
     assert (await admin.post("/api/roles", json={"name": "staff", "permissions": []})).is_success
     assert "files:read" not in (await admin.get("/api/roles")).text
     app.state.db.settings.upload = True
-    roles = (await admin.get("/api/roles")).json()["data"]
+    roles = (await admin.get("/api/roles")).json()["data"]["list"]
     assert next(r for r in roles if r["name"] == "staff")["permissions"] == ["files:read"]
 
 
@@ -109,7 +117,7 @@ async def test_monitor_down_notification(tmp_path: Path) -> None:
         )
         sent = asyncio.Event()
         loop = asyncio.get_running_loop()
-        with patch("iboot.monitor.smtplib.SMTP_SSL") as smtp:
+        with patch("iboot.core.mail.smtplib.SMTP_SSL") as smtp:
             delivery = smtp.return_value.__enter__.return_value.send_message
             settings.interval = 0.05  # type: ignore[assignment]
 
@@ -129,3 +137,58 @@ async def test_monitor_down_notification(tmp_path: Path) -> None:
                 task.cancel()
                 with pytest.raises(asyncio.CancelledError):
                     await task
+
+
+async def test_files_scope_and_retry(admin: AsyncClient, app: FastAPI, tmp_path: Path) -> None:
+    role = {
+        "name": "documents",
+        "permissions": ["assistant:read", "files:read", "files:write", "files:delete"],
+    }
+    assert (await admin.post("/api/roles", json=role)).is_success
+    creds = {"username": "docs", "password": PASSWORD}
+    assert (await admin.post("/api/users", json={**creds, "role": "documents"})).is_success
+    headers = {
+        "Authorization": "Bearer "
+        + (await admin.post("/api/auth/login", json=creds)).json()["data"]["access_token"]
+    }
+    assert (
+        await admin.post("/api/files?shared=true", headers=headers, files={"file": b"x"})
+    ).status_code == 403
+    for shared in ("true", "false"):
+        file = (
+            await admin.post("/api/files?shared=" + shared, files={"file": (shared, b"ok")})
+        ).json()["data"]
+        url = f"/api/files/{file['id']}"
+        assert (await admin.get(url, headers=headers)).status_code == (
+            200 if shared == "true" else 404
+        )
+        assert (await admin.delete(url, headers=headers)).status_code == 404
+    assert (await admin.get("/api/files", headers=headers)).json()["data"]["size"] == 1
+    assert (
+        await admin.post(
+            "/api/assistant/query", headers=headers, json={"source": "files", "fields": ["name"]}
+        )
+    ).json()["data"]["rows"] == [{"name": "true"}]
+    from iboot.modules.files import assemble
+
+    folder = tmp_path / "parts"
+    folder.mkdir()
+    part = folder / "0.part"
+    part.write_bytes(b"first")
+    with pytest.raises(FileNotFoundError):
+        assemble(folder, tmp_path / "file", PART_SIZE + 1)
+    assert part.read_bytes() == b"first"
+
+
+async def test_area_hot_invalidation(admin: AsyncClient) -> None:
+    path = "/api/app/areas"
+    assert (
+        await admin.post(
+            "/api/rules", json={"resource": path, "mode": "hot", "seconds": 86400, "requests": 1}
+        )
+    ).is_success
+    assert (await admin.get(path)).is_success
+    assert (
+        await admin.post("/api/catalog/areas", json={"name": "city", "code": "testcity"})
+    ).is_success
+    assert (await admin.get(path)).status_code == 429

@@ -1,7 +1,7 @@
 """Only questions and authorized schema descriptions leave the server."""
 
 import asyncio
-from typing import Any
+from typing import Annotated, Any
 
 import httpx
 from fastapi import APIRouter, Request
@@ -15,7 +15,7 @@ from iboot.core.errors import Error
 from iboot.core.http import Problem, Result
 
 from .analytics import Plan, compile_plan, invalid, relations, sources
-from .auth import Bearer, Current, current_user, permissions, require
+from .auth import RESERVED, Bearer, Current, current_user, permissions, require
 
 router = APIRouter(
     prefix="/assistant", tags=["Assistant"], dependencies=[require("assistant:read")]
@@ -24,7 +24,9 @@ router = APIRouter(
 
 class Question(BaseModel):
     question: str = Field(min_length=1, max_length=1500)
-    history: list[str] = Field(default_factory=list, max_length=3)
+    history: list[Annotated[str, Field(max_length=1500)]] = Field(
+        default_factory=list, max_length=3
+    )
     key: SecretStr | None = None
 
 
@@ -52,12 +54,16 @@ async def model(
     if web:
         url = settings.search_url or url.removesuffix("/chat/completions") + "/responses"
     key = body.key or settings.assistant_key
-    response = await request.app.state.flow.outbound(
-        "POST",
-        url,
-        headers={"Authorization": "Bearer " + key.get_secret_value()} if key else {},
-        json={"model": settings.assistant_model, **payload},
-    )
+    try:
+        async with asyncio.timeout(settings.analysis_timeout), request.app.state.model_slots:
+            response = await request.app.state.flow.outbound(
+                "POST",
+                url,
+                headers={"Authorization": "Bearer " + key.get_secret_value()} if key else {},
+                json={"model": settings.assistant_model, **payload},
+            )
+    except TimeoutError as exc:
+        raise Problem(Error.MODEL_UNAVAILABLE, "Model time budget exceeded") from exc
     response.raise_for_status()
     return response.json()
 
@@ -99,9 +105,16 @@ async def scope(request: Request, user: Current, session: Session) -> dict[str, 
     grants = set(await session.scalars(permissions(user)))
     if "assistant:read" not in grants:
         raise Problem(Error.FORBIDDEN, "Permission denied")
-    tables = sources(db.settings, grants, request.app.state.resources, user.role == "admin")
+    tables = sources(
+        db.settings,
+        grants,
+        request.app.state.resources,
+        user.role == "admin",
+        user.id,
+        user.department_id,
+    )
     for name, (permission, projection) in request.app.state.analytics.items():
-        if permission in grants:
+        if permission in grants and (permission not in RESERVED or user.role == "admin"):
             if name in tables:
                 raise ValueError(f"Duplicate source: {name}")
             tables[name] = projection(user).subquery(name)
@@ -134,10 +147,10 @@ async def answer(
             if name in catalog
         }
         prompt = f"""Return only JSON matching {Plan.model_json_schema()}. Sources: {catalog}. Field labels: {titles}. Allowed pairs: {sorted(relations(tables, resources))}.
-Use source.field, including join.right. Never invent text filters. For detail rows use fields.
+Use source.field, including join.right. Use only numbers and text from the question in filters. For detail rows use fields.
 For aggregates use group (optionally year:, month:, day: prefix), metrics keyed by output name,
 count field * for row count, percent with condition for percentages. Use output names for order and having.
-Login events have audit.action POST /api/auth/login. Do not use SQL."""
+For 登录失败 use login.status >= 400; for 登录成功 use login.status = 200. Login events have audit.action POST /api/auth/login. Do not use SQL."""
         messages = [{"role": "system", "content": prompt}] + [
             {"role": "user", "content": q} for q in [*body.history, body.question]
         ]
@@ -204,10 +217,8 @@ async def query(
     request: Request,
     session: Session,
     bearer: Bearer,
-    page: int = 1,
+    page: Annotated[int, Field(ge=1, le=2147483647)] = 1,
 ) -> Result[Answer]:
-    if page < 1:
-        raise invalid()
     return Result(data=await answer(body, user, request, session, page, bearer))
 
 

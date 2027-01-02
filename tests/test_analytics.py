@@ -1,5 +1,6 @@
 import asyncio
 import json
+from typing import Any
 
 from fastapi import FastAPI
 from httpx import AsyncClient
@@ -203,3 +204,33 @@ async def test_revocation_during_model_call(app: FastAPI, admin: AsyncClient) ->
             f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}"
         )
         assert (await admin.post(URL, json={"question": "users"})).status_code == 403
+
+
+async def test_declared_source_and_model_filters(admin: AsyncClient, app: FastAPI) -> None:
+    import pytest
+    from sqlalchemy import select
+
+    from iboot.core.http import Problem
+    from iboot.main import register_routes
+    from iboot.models import User
+    from iboot.modules.analytics import Plan, compile_plan, sources
+    from iboot.modules.auth import Current, require
+
+    def projection(actor: User) -> Any:
+        return select(User.username).where(User.id == actor.id)
+
+    @app.get("/api/own", dependencies=[require("users:read", source=("own", projection))])
+    async def own(user: Current) -> str:
+        return user.username
+
+    register_routes(app)
+    response = await admin.post(URL, json={"source": "own", "fields": ["username"]})
+    assert response.json()["data"]["rows"] == [{"username": "test_admin"}]
+    tables = sources(app.state.db.settings, {"login:read"}, {}, False)
+    plan = Plan.model_validate(
+        {"source": "login", "filters": [{"field": "status", "op": "ge", "value": 400}]}
+    )
+    assert compile_plan(plan, tables, "登录失败次数").compile()
+    plan.filters[0].field = "id"
+    with pytest.raises(Problem):
+        compile_plan(plan, tables, "登录失败次数")

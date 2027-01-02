@@ -1,20 +1,23 @@
 import asyncio
 import logging
+import shutil
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Annotated, Any
 from zoneinfo import ZoneInfo
 
 from apscheduler.triggers.cron import CronTrigger
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, Query, Request
 from pydantic import BaseModel, Field, computed_field
-from sqlalchemy import delete, func, select, text, update
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.dialects.postgresql import insert
 
-from iboot.core.database import Database, Session
+from iboot.core.database import Database, Session, after_commit
 from iboot.core.errors import Error
 from iboot.core.http import Problem, Result
 from iboot.core.pagination import Page, Paging, paginate
-from iboot.models import Challenge, Job, LoginSession, Run, UploadSession
+from iboot.models import Audit, Challenge, Job, LoginLimit, LoginSession, Run, UploadSession
 
 from .auth import Current, permissions, require
 
@@ -78,18 +81,66 @@ def preview(cron: str, now: datetime, zone: str = "UTC") -> list[datetime]:
     return times
 
 
+def should_refresh(
+    changed: bool,
+    now: datetime,
+    refresh: datetime,
+    schedules: list[tuple[Job, CronTrigger, datetime]],
+) -> bool:
+    due_now = any(due <= now for _, _, due in schedules)
+    return (changed or now >= refresh) and not due_now
+
+
 async def cleanup(db: Database, parameter: str) -> str:
     async with db.sessions.begin() as session:
+        expired = await session.scalars(
+            select(UploadSession.key).where(UploadSession.expires <= func.now())
+        )
+        directories = list(expired)
         await session.execute(delete(LoginSession).where(LoginSession.expires_at <= func.now()))
+        await session.execute(delete(LoginLimit).where(LoginLimit.expires <= func.now()))
         await session.execute(delete(Challenge).where(Challenge.expires <= func.now()))
-        await session.execute(delete(UploadSession).where(UploadSession.expires <= func.now()))
+        await session.execute(delete(UploadSession).where(UploadSession.key.in_(directories)))
+        for statement in cleanup_statements(db):
+            await session.execute(statement)
+    if directories:
+        root = db.settings.upload_dir
+        base = root if root.is_absolute() else Path.cwd() / root
+        await asyncio.to_thread(
+            lambda: [shutil.rmtree(base / "parts" / key, ignore_errors=True) for key in directories]
+        )
     return "Expired sessions and challenges removed"
 
 
-async def heartbeat(db: Database, parameter: str) -> str:
-    async with db.sessions() as session:
-        await session.execute(text("SELECT 1"))
-    return parameter or "ok"
+def cleanup_statements(db: Database) -> list[Any]:
+    limits = []
+    if db.settings.audit_retention_days:
+        limits.append(
+            delete(Audit).where(
+                Audit.id.in_(
+                    select(Audit.id)
+                    .where(
+                        Audit.created
+                        < func.now() - timedelta(days=db.settings.audit_retention_days)
+                    )
+                    .limit(db.settings.cleanup_batch_size)
+                )
+            )
+        )
+    if db.settings.run_retention_days:
+        limits.append(
+            delete(Run).where(
+                Run.id.in_(
+                    select(Run.id)
+                    .where(
+                        Run.finished.is_not(None),
+                        Run.finished < func.now() - timedelta(days=db.settings.run_retention_days),
+                    )
+                    .limit(db.settings.cleanup_batch_size)
+                )
+            )
+        )
+    return limits
 
 
 type Handler = Callable[[Database, str], Awaitable[str]]
@@ -123,28 +174,38 @@ class Scheduler:
                     .on_conflict_do_nothing()
                 )
 
-    def submit(self, job: Job, trigger: str) -> asyncio.Task[RunView]:
+    def submit(
+        self, job: Job, trigger: str, accepted: asyncio.Future[int] | None = None
+    ) -> asyncio.Task[RunView]:
         if self.stopping or job.name in self.running:
             raise Problem(Error.WRITE_CONFLICT, "Job busy or shutting down")
         if job.name not in self.handlers:
             raise Problem(Error.JOB_NOT_FOUND, "Handler unavailable")
-        task = asyncio.create_task(self.execute(job, trigger))
+        task = asyncio.create_task(self.execute(job, trigger, accepted))
         self.running[job.name] = task
-        task.add_done_callback(lambda done: self.completed(job.name, done))
+        task.add_done_callback(lambda done: self.completed(job.name, done, accepted))
         return task
 
-    def completed(self, name: str, task: asyncio.Task[RunView]) -> None:
+    def completed(
+        self, name: str, task: asyncio.Task[RunView], accepted: asyncio.Future[int] | None
+    ) -> None:
+        if accepted is not None and not accepted.done():
+            accepted.set_exception(Problem(Error.DATABASE_UNAVAILABLE, "Unable to start job"))
         del self.running[name]
         if not task.cancelled() and (exc := task.exception()):
             logger.error("Job record failed: %s", name, exc_info=exc)
 
-    async def execute(self, job: Job, trigger: str) -> RunView:
+    async def execute(
+        self, job: Job, trigger: str, accepted: asyncio.Future[int] | None
+    ) -> RunView:
         async with self.db.sessions.begin() as session:
             record = Run(
                 name=job.name, trigger=trigger, result="Running", started=datetime.now(UTC)
             )
             session.add(record)
             await session.flush()
+        if accepted is not None and not accepted.done():
+            accepted.set_result(record.id)
         success = False
         result = "Interrupted"
         try:
@@ -174,9 +235,7 @@ class Scheduler:
         refresh = datetime.min.replace(tzinfo=UTC)
         while True:
             now = datetime.now(UTC)
-            if self.changed.is_set() or (
-                now >= refresh and not any(due <= now for _, _, due in schedules)
-            ):
+            if should_refresh(self.changed.is_set(), now, refresh, schedules):
                 self.changed.clear()
                 try:
                     async with self.db.sessions() as session:
@@ -229,36 +288,47 @@ async def runs(session: Session, params: Paging) -> Result[Page[RunView]]:
 
 
 @router.get("/preview", dependencies=[require("jobs:read")])
-async def upcoming(cron: str, request: Request) -> Result[list[datetime]]:
-    return Result(data=preview(cron, datetime.now(UTC), request.app.state.db.settings.job_timezone))
+async def upcoming(
+    cron: Annotated[str, Query(max_length=120)], request: Request, session: Session
+) -> Result[list[datetime]]:
+    await session.close()
+    return Result(
+        data=await asyncio.to_thread(
+            preview, cron, datetime.now(UTC), request.app.state.db.settings.job_timezone
+        )
+    )
 
 
 @router.put("/{name}")
 async def configure(
     name: str, body: Schedule, session: Session, request: Request, user: Current
 ) -> Result[None]:
-    preview(body.cron, datetime.now(UTC), request.app.state.db.settings.job_timezone)
-    job = await session.get(Job, name)
-    if not job:
-        raise Problem(Error.JOB_NOT_FOUND, "Unknown job")
     grants = set(await session.scalars(permissions(user)))
     if not grants.intersection({"jobs:status", "jobs:configure"}):
         raise Problem(Error.FORBIDDEN, "Permission denied")
+    await session.close()
+    await asyncio.to_thread(
+        preview, body.cron, datetime.now(UTC), request.app.state.db.settings.job_timezone
+    )
+    job = await session.get(Job, name)
+    if not job:
+        raise Problem(Error.JOB_NOT_FOUND, "Unknown job")
     for key, value in body.model_dump().items():
         permission = "jobs:status" if key == "enabled" else "jobs:configure"
         if value != getattr(job, key) and permission not in grants:
             raise Problem(Error.FORBIDDEN, "Permission denied")
         setattr(job, key, value)
-    await session.commit()
-    request.app.state.scheduler.changed.set()
+    after_commit(request, request.app.state.scheduler.changed.set)
     return Result(data=None)
 
 
-@router.post("/{name}/run", dependencies=[require("jobs:run")])
-async def start(name: str, request: Request, session: Session) -> Result[RunView]:
+@router.post("/{name}/run", status_code=202, dependencies=[require("jobs:run")])
+async def start(name: str, request: Request, session: Session) -> Result[int]:
     job = await session.get(Job, name)
     if not job:
         raise Problem(Error.JOB_NOT_FOUND, "Unknown job")
     await session.close()
     scheduler: Scheduler = request.app.state.scheduler
-    return Result(data=await asyncio.shield(scheduler.submit(job, "manual")))
+    accepted: asyncio.Future[int] = asyncio.get_running_loop().create_future()
+    scheduler.submit(job, "manual", accepted)
+    return Result(data=await accepted)

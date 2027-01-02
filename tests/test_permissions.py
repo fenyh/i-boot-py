@@ -38,7 +38,11 @@ async def test_account_constraints(admin: AsyncClient) -> None:
     staff = (await admin.get(users, params={"name": "worker"})).json()["data"]["list"][0]
     assert (await admin.delete(users + "/" + str(staff["id"]))).is_success
     assert (await admin.delete(roles + "/staff")).is_success
-    me = (await admin.get(users)).json()["data"]["list"][0]
+    me = next(
+        row
+        for row in (await admin.get(users)).json()["data"]["list"]
+        if row["username"] == "test_admin"
+    )
     own = users + "/" + str(me["id"])
     assert (await admin.delete(own)).status_code == 409
     assert (
@@ -98,7 +102,7 @@ async def test_membership_and_suspension(admin: AsyncClient) -> None:
     assert (await admin.post("/api/auth/login", json=login)).is_success
 
 
-async def test_action_permissions_and_menus(admin: AsyncClient) -> None:
+async def test_action_permissions_and_menus(admin: AsyncClient, app: FastAPI) -> None:
     role = {
         "name": "operator",
         "permissions": ["files:read", "files:write", "jobs:read", "jobs:run"],
@@ -117,15 +121,37 @@ async def test_action_permissions_and_menus(admin: AsyncClient) -> None:
     console = (await admin.get("/api/console", headers=headers)).json()["data"]
     assert [m["code"] for m in console["menus"]] == ["jobs"]
     assert "files" not in console["pages"]
-    assert (await admin.post("/api/jobs/heartbeat/run", headers=headers)).is_success
+    assert (await admin.post("/api/jobs/cleanup/run", headers=headers)).is_success
+    await app.state.scheduler.stop()
     assert (
         await admin.put(
-            "/api/jobs/heartbeat",
+            "/api/jobs/cleanup",
             headers=headers,
             json={"cron": "* * * * *", "description": "new", "enabled": True},
         )
     ).status_code == 403
     assert (await admin.delete("/api/files/1", headers=headers)).status_code == 403
+
+
+async def test_explicit_role_menus(admin: AsyncClient) -> None:
+    role = {"name": "reader", "permissions": ["product:read", "notices:read"]}
+    assert (await admin.post("/api/roles", json=role)).is_success
+    credentials = {"username": "menu-reader", "password": PASSWORD}
+    assert (await admin.post("/api/users", json={**credentials, "role": "reader"})).is_success
+    token = (await admin.post("/api/auth/login", json=credentials)).json()["data"]["access_token"]
+    headers = {"Authorization": "Bearer " + token}
+    menu = await admin.post("/api/catalog/menus", json={"code": "notices", "name": "公告"})
+    menu_id = menu.json()["data"]["id"]
+    assert (await admin.put("/api/roles/reader/menus", json={"menu_ids": [menu_id]})).is_success
+    console = (await admin.get("/api/console", headers=headers)).json()["data"]
+    assert menu_id in [item["id"] for item in console["menus"]]
+    assert "notices" in console["pages"]
+    assert (
+        await admin.put("/api/roles/reader/menus", json={"menu_ids": [], "hidden_ids": [menu_id]})
+    ).is_success
+    console = (await admin.get("/api/console", headers=headers)).json()["data"]
+    assert [item["id"] for item in console["menus"]] == []
+    assert console["pages"] == ["product"]
 
 
 async def test_failed_login_limit_and_log(app: FastAPI, admin: AsyncClient) -> None:
@@ -143,7 +169,7 @@ async def test_password_reset_and_status(admin: AsyncClient, app: FastAPI) -> No
     path = f"/api/users/{key}"
     token = (await admin.post("/api/auth/login", json=body)).json()["data"]["access_token"]
     app.state.regions = {"127.0.0.0/8": "local", "127.0.0.1/32": "localhost"}
-    assert (await admin.get("/api/sessions")).json()["data"][0]["location"] == "localhost"
+    assert (await admin.get("/api/sessions")).json()["data"]["list"][0]["location"] == "localhost"
     assert (
         await admin.put(path + "/password", json={"password": "new-member-password"})
     ).is_success
@@ -157,3 +183,48 @@ async def test_password_reset_and_status(admin: AsyncClient, app: FastAPI) -> No
     assert (await admin.post("/api/auth/login", json=body)).status_code == 401
     assert (await admin.put(path + "/status", json={"enabled": True})).is_success
     assert (await admin.post("/api/auth/login", json=body)).is_success
+
+
+async def test_additional_roles_need_grant(admin: AsyncClient) -> None:
+    extra = {"name": "auditor", "permissions": ["audit:read"]}
+    assert (await admin.post("/api/roles", json=extra)).is_success
+    target = await admin.post(
+        "/api/users", json={"username": "target", "password": PASSWORD, "role": "viewer"}
+    )
+    uid = target.json()["data"]["id"]
+    body = {"username": "target", "role": "viewer", "additional_roles": ["auditor"]}
+    assert (await admin.put(f"/api/users/{uid}", json=body)).is_success
+    listing = (await admin.get("/api/users")).json()["data"]["list"]
+    assert next(u for u in listing if u["id"] == uid)["additional_roles"] == ["auditor"]
+    assert (await admin.put(f"/api/users/{uid}", json={**body, "additional_roles": []})).is_success
+    listing = (await admin.get("/api/users")).json()["data"]["list"]
+    assert next(u for u in listing if u["id"] == uid)["additional_roles"] == []
+
+
+async def test_write_does_not_imply_delete(admin: AsyncClient) -> None:
+    role = {"name": "editor", "permissions": ["product:read", "product:write"]}
+    assert (await admin.post("/api/roles", json=role)).is_success
+    credentials = {"username": "editor", "password": PASSWORD}
+    assert (await admin.post("/api/users", json={**credentials, "role": "editor"})).is_success
+    token = (await admin.post("/api/auth/login", json=credentials)).json()["data"]["access_token"]
+    headers = {"Authorization": "Bearer " + token}
+    created = await admin.post(
+        "/api/products",
+        headers=headers,
+        json={"sku": "DELETE-DENIED", "name": "Denied", "price": "1.00"},
+    )
+    assert created.is_success
+    assert (
+        await admin.delete("/api/products/" + str(created.json()["data"]["id"]), headers=headers)
+    ).status_code == 403
+    console = (await admin.get("/api/console", headers=headers)).json()["data"]
+    assert "product" not in console["deletable"]
+
+
+async def test_security_headers(admin: AsyncClient) -> None:
+    response = await admin.get("/health")
+    assert response.headers["x-content-type-options"] == "nosniff"
+    assert response.headers["x-frame-options"] == "DENY"
+    assert response.headers["referrer-policy"] == "same-origin"
+    assert "default-src 'self'" in response.headers["content-security-policy"]
+    assert "img-src 'self' data: blob:" in response.headers["content-security-policy"]

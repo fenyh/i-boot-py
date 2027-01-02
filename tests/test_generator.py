@@ -1,5 +1,6 @@
 import argparse
 import asyncio
+import json
 from pathlib import Path
 from uuid import uuid4
 
@@ -29,7 +30,7 @@ async def test_generated_resource(tmp_path: Path, app: FastAPI, admin: AsyncClie
     with pytest.raises(SystemExit):
         project(target, False)
     db: Database = app.state.db
-    name = "biz_t" + uuid4().hex
+    name = "biz_t" + uuid4().hex[:24]
     child = name + "_line"
     lookup = name + "_ref"
     settings = argparse.Namespace(
@@ -82,9 +83,18 @@ async def test_generated_resource(tmp_path: Path, app: FastAPI, admin: AsyncClie
     await generate(settings, target, db)
     with pytest.raises(SystemExit):
         await generate(settings, target, db)
+    settings.design = "-"
+    settings.field.append("owner=tree")
+    settings.data_scope = "self"
+    settings.owner_field = "missing"
+    with pytest.raises(SystemExit):
+        await generate(settings, target, db)
+    settings.field.pop()
+    settings.design = False
     async with db.sessions.begin() as session:
         await session.execute(text(f"ALTER TABLE {child} ADD COLUMN internal_note text"))
         await session.execute(text(f"ALTER TABLE {name} ADD COLUMN private_note text"))
+        await session.execute(text(f"ALTER TABLE {name} ADD COLUMN api_token text"))
     descriptors = tmp_path / "isolated"
     descriptors.mkdir()
     (target / "iboot/business" / f"{name}.json").rename(descriptors / f"{name}.json")
@@ -94,10 +104,26 @@ async def test_generated_resource(tmp_path: Path, app: FastAPI, admin: AsyncClie
     assert (await admin.get(url)).status_code == 403
     async with db.sessions.begin() as session:
         session.add_all(
-            Grant(role="admin", permission=f"{name}:{action}") for action in ("read", "write")
+            Grant(role="admin", permission=f"{name}:{action}")
+            for action in ("read", "write", "delete")
         )
     spec = (await admin.get("/api/console")).json()["data"]["business"][0]
-    assert spec["fields"]["ref"]["options"] == [["1", "HQ"]]
+    assert "options" not in spec["fields"]["ref"]
+    assert (await admin.get(url + "/options/ref")).status_code == 404
+    (descriptors / "lookup.json").write_text(
+        json.dumps(
+            {
+                "id": lookup,
+                "title": "Groups",
+                "fields": {"title": {"title": "title", "type": "text", "nullable": True}},
+            }
+        )
+    )
+    app.state.resources = await load(db, descriptors)
+    assert (await admin.get(url + "/options/ref")).status_code == 403
+    async with db.sessions.begin() as session:
+        session.add(Grant(role="admin", permission=lookup + ":read"))
+    assert (await admin.get(url + "/options/ref")).json()["data"]["list"] == [["1", "HQ"]]
     body = {
         "title": "Store",
         "score": "12.34",
@@ -113,6 +139,8 @@ async def test_generated_resource(tmp_path: Path, app: FastAPI, admin: AsyncClie
     ]["list"]
     assert rows[0]["id"] == key
     assert "private_note" not in rows[0]
+    assert "api_token" not in rows[0]
+    assert "api_token" not in spec["fields"]
     for invalid in (
         {},
         {"private_note": "hidden"},
@@ -121,7 +149,8 @@ async def test_generated_resource(tmp_path: Path, app: FastAPI, admin: AsyncClie
     ):
         assert (await admin.put(path, json=invalid)).status_code == 400
     assert (await admin.put(url + "/-1", json=body)).status_code == 404
-    details = rows[0]["details"]
+    assert rows[0]["details"] == 1
+    details = (await admin.get(path + "/details")).json()["data"]["list"]
     assert details[0]["description"] == "first"
     assert spec["fields"]["details"]["columns"]["description"]["type"] == "text"
     query = {
@@ -136,6 +165,59 @@ async def test_generated_resource(tmp_path: Path, app: FastAPI, admin: AsyncClie
     assert (await admin.put(path, json={**body, "parent": key})).status_code == 409
     assert (await admin.put(path, json={**body, "details": details})).is_success
     assert (await admin.put(path, json={**body, "details": []})).is_success
+
+    owner_name = "biz_o" + uuid4().hex
+    async with db.sessions.begin() as conn:
+        await conn.execute(
+            text(f"CREATE TABLE {owner_name}(id bigint PRIMARY KEY,owner bigint,title text)")
+        )
+    owner_spec = tmp_path / "owned"
+    owner_spec.mkdir()
+    (owner_spec / f"{owner_name}.json").write_text(
+        json.dumps(
+            {
+                "id": owner_name,
+                "title": "Owned",
+                "fields": {
+                    "owner": {"title": "owner", "type": "number", "nullable": False},
+                    "title": {"title": "title", "type": "text", "nullable": False},
+                },
+                "data_scope": "self",
+                "owner_field": "owner",
+            }
+        )
+    )
+    app.state.resources.update(await load(db, owner_spec))
+    async with db.sessions.begin() as session:
+        session.add_all(
+            Grant(role="admin", permission=f"{owner_name}:{action}")
+            for action in ("read", "write", "delete")
+        )
+    owned_url = "/api/business/" + owner_name
+    created = await admin.post(owned_url, json={"title": "mine"})
+    assert created.is_success
+    assert (await admin.get(owned_url)).json()["data"]["size"] == 1
+    owner_id = (await admin.get("/api/users?name=test_admin")).json()["data"]["list"][0]["id"]
+    async with db.sessions.begin() as session:
+        await session.execute(
+            text(f"INSERT INTO {owner_name}(id,owner,title) VALUES (:id,:owner,'other')"),
+            {"id": 9001, "owner": owner_id + 1},
+        )
+    assert (await admin.get(owned_url)).json()["data"]["size"] == 1
+    assert (await admin.put(owned_url + "/9001", json={"title": "nope"})).status_code == 404
+    assert (await admin.delete(owned_url + "/9001")).status_code == 404
+    assistant = await admin.post(
+        "/api/assistant/query", json={"source": owner_name, "fields": ["title"]}
+    )
+    assert assistant.json()["data"]["rows"] == [{"title": "mine"}]
+    resource = app.state.resources[owner_name]
+    resource.predicate = lambda table, uid, dept: table.c.title != "mine"
+    assert (await admin.get(owned_url)).json()["data"]["size"] == 0
+    assert (await admin.delete(owned_url + "/" + created.json()["data"])).status_code == 404
+    assistant = await admin.post(
+        "/api/assistant/query", json={"source": owner_name, "fields": ["title"]}
+    )
+    assert assistant.json()["data"]["rows"] == []
     assert (await admin.delete(path)).is_success
 
 

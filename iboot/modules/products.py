@@ -1,11 +1,12 @@
 from decimal import Decimal
 from typing import Annotated
 
-from fastapi import APIRouter, Path
-from pydantic import BaseModel, ConfigDict, Field, field_serializer
-from sqlalchemy import select
+from fastapi import APIRouter, Path, Response, UploadFile
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_serializer
+from sqlalchemy import Select, select
 from sqlalchemy.exc import IntegrityError
 
+from iboot.core import excel
 from iboot.core.database import Session, constraint_name
 from iboot.core.errors import Error
 from iboot.core.http import Problem, Result, errors
@@ -16,6 +17,7 @@ from .product_model import Product
 
 READ = "product:read"
 WRITE = "product:write"
+DELETE = "product:delete"
 router = APIRouter(prefix="/products", tags=["Products"], responses=errors(401, 403))
 ProductId = Annotated[int, Path(gt=0, le=2147483647)]
 
@@ -59,12 +61,38 @@ async def create(body: ProductInput, session: Session) -> Result[ProductView]:
     return await save(session, row)
 
 
-@router.get("", dependencies=[require(READ)])
-async def search(session: Session, params: Paging) -> Result[Page[ProductView]]:
+def products(params: Paging) -> Select[tuple[Product]]:
     query = select(Product).order_by(Product.id)
     if params.name:
         query = query.where(Product.name.icontains(params.name, autoescape=True))
-    return Result(data=await paginate(session, query, params, ProductView))
+    return query
+
+
+@router.get("/export", dependencies=[require(READ)])
+async def export_sheet(session: Session, params: Paging) -> Response:
+    rows = await session.scalars(products(params).limit(excel.LIMIT + 1))
+    data = [ProductInput.model_validate(r, from_attributes=True).model_dump() for r in rows]
+    await session.close()
+    return await excel.download(list(ProductInput.model_fields), data)
+
+
+@router.post("/import", dependencies=[require(WRITE)])
+async def import_sheet(session: Session, file: UploadFile) -> Result[int]:
+    await session.close()
+    rows = await excel.read_sheet(file, list(ProductInput.model_fields))
+    for i, row in rows:
+        try:
+            await create(ProductInput.model_validate(row), session)
+        except ValidationError as exc:
+            raise Problem(Error.INVALID_RECORD, f"Row {i}: {exc.errors()[0]['loc'][0]}") from exc
+        except Problem as exc:
+            raise Problem(exc.code, f"Row {i}: {exc.detail}") from exc
+    return Result(data=len(rows))
+
+
+@router.get("", dependencies=[require(READ)])
+async def search(session: Session, params: Paging) -> Result[Page[ProductView]]:
+    return Result(data=await paginate(session, products(params), params, ProductView))
 
 
 @router.get("/{product_id}", responses=errors(404), dependencies=[require(READ)])
@@ -82,7 +110,7 @@ async def replace(
     return await save(session, row)
 
 
-@router.delete("/{product_id}", responses=errors(404), dependencies=[require(WRITE)])
+@router.delete("/{product_id}", responses=errors(404), dependencies=[require(DELETE)])
 async def remove(product_id: ProductId, session: Session) -> Result[None]:
     await session.delete(await find_product(session, product_id))
     return Result(data=None)

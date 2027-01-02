@@ -1,14 +1,21 @@
 import argparse
 import asyncio
+import csv
 import getpass
 import os
+from graphlib import TopologicalSorter
+from itertools import batched
+from pathlib import Path
 
 from pydantic import TypeAdapter, ValidationError
+from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert
 
+from iboot.core.cache import RedisCache
 from iboot.core.database import Database, Settings
 from iboot.core.security import Username, hash_password
 from iboot.models import Catalog, User
+from iboot.modules.catalog import Record
 
 ROLES = ("admin", "viewer")
 
@@ -25,38 +32,94 @@ async def create_user(db: Database, username: str, password: str, role: str) -> 
         return user_id is not None
 
 
+def read_areas(path: Path) -> dict[str, tuple[str, str]]:
+    rows = {}
+    with path.open(encoding="utf-8-sig", newline="") as stream:
+        reader = csv.DictReader(stream)
+        if reader.fieldnames != ["code", "name", "parent_code"]:
+            raise ValueError("Expected code,name,parent_code")
+        for line, row in enumerate(reader, 2):
+            item = Record(code=row["code"], name=row["name"])
+            if item.code in rows or None in row or row["parent_code"] is None:
+                raise ValueError(f"Invalid or duplicate area at line {line}")
+            rows[item.code] = (item.name, row["parent_code"].strip())
+    return rows
+
+
+async def import_areas(db: Database, rows: dict[str, tuple[str, str]]) -> None:
+    tree = TopologicalSorter(
+        {code: [parent] if parent else [] for code, (_, parent) in rows.items()}
+    )
+    tree.prepare()
+    ids: dict[str, int] = {}
+    async with db.sessions.begin() as session:
+        while tree.is_active():
+            level = tree.get_ready()
+            values = []
+            for code in level:
+                if code not in rows:
+                    raise ValueError(f"Missing parent area: {code}")
+                name, parent = rows[code]
+                values.append(
+                    dict(
+                        kind="areas",
+                        code=code,
+                        name=name,
+                        parent_id=ids.get(parent),
+                        value="",
+                        position=0,
+                        enabled=True,
+                    )
+                )
+            statement = insert(Catalog.metadata.tables["catalog"])
+            await session.execute(
+                statement.on_conflict_do_update(
+                    constraint="uq_catalog_code",
+                    set_={
+                        "name": statement.excluded.name,
+                        "parent_id": statement.excluded.parent_id,
+                    },
+                ),
+                values,
+            )
+            for chunk in batched(level, 10000, strict=False):
+                query = select(Catalog.code, Catalog.id).where(
+                    Catalog.kind == "areas", Catalog.code.in_(chunk)
+                )
+                ids.update((await session.execute(query)).tuples().all())
+            tree.done(*level)
+    if db.settings.redis_url:
+        cache = RedisCache(db.settings.redis_url.get_secret_value())
+        try:
+            await cache.invalidate("/api/app/areas")
+        finally:
+            await cache.close()
+
+
 async def main() -> None:
     parser = argparse.ArgumentParser(description="Create an i-boot-py account")
     parser.add_argument("username", nargs="?")
-    parser.add_argument("--sample-areas", action="store_true")
+    areas = parser.add_mutually_exclusive_group()
+    areas.add_argument("--sample-areas", action="store_true")
+    areas.add_argument("--areas", type=Path)
     parser.add_argument("--role", choices=ROLES, default="viewer")
     args = parser.parse_args()
-    if args.sample_areas:
+    if args.sample_areas or args.areas:
         db = Database(Settings())
         try:
-            async with db.sessions.begin() as session:
-                parent = None
-                for code, name in (
-                    ("demo01", "示例省"),
-                    ("demo0101", "示例市"),
-                    ("demo010101", "示例区"),
-                ):
-                    parent = await session.scalar(
-                        insert(Catalog)
-                        .values(
-                            kind="areas",
-                            code=code,
-                            name=name,
-                            value="",
-                            position=0,
-                            parent_id=parent,
-                            enabled=True,
-                        )
-                        .on_conflict_do_nothing()
-                        .returning(Catalog.id)
-                    )
-                    if parent is None:
-                        parser.error("Sample area already exists")
+            rows = (
+                await asyncio.to_thread(read_areas, args.areas)
+                if args.areas
+                else {
+                    "990000": ("示例省", ""),
+                    "990100": ("示例市", "990000"),
+                    "990101": ("示例区", "990100"),
+                }
+            )
+            await import_areas(db, rows)
+            print(f"Imported {len(rows)} areas")
+        except (ValueError, OSError, csv.Error) as exc:
+            parser.error(str(exc))
         finally:
             await db.engine.dispose()
         return

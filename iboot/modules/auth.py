@@ -1,8 +1,9 @@
 import hashlib
 import secrets
 from base64 import b64encode
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
-from typing import Annotated
+from typing import Annotated, Any
 
 from anyio import to_thread
 from argon2.exceptions import VerifyMismatchError
@@ -10,13 +11,14 @@ from cryptography.exceptions import InvalidTag
 from fastapi import APIRouter, Depends, Request, Response, params
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field, SecretStr
-from sqlalchemy import Select, delete, func, select
+from sqlalchemy import Select, case, delete, func, select, update
+from sqlalchemy.dialects.postgresql import insert
 
 from iboot.core.database import Database, Session
 from iboot.core.errors import Error
 from iboot.core.http import Problem, Result, errors
 from iboot.core.security import Username, hasher, password_workers
-from iboot.models import Audit, Challenge, Grant, LoginSession, Membership, User
+from iboot.models import Challenge, Grant, LoginLimit, LoginSession, Membership, Role, User
 
 router = APIRouter(prefix="/auth", tags=["Authentication"], responses=errors(401))
 Bearer = Annotated[HTTPAuthorizationCredentials | None, Depends(HTTPBearer(auto_error=False))]
@@ -49,13 +51,15 @@ def unauthorized() -> Problem:
     return Problem(Error.AUTH_REQUIRED, "Authentication required", {"WWW-Authenticate": "Bearer"})
 
 
-def permissions(user: User) -> Select[tuple[str]]:
+def active_roles(user: User) -> Select[tuple[str]]:
     additional = select(Membership.role).where(Membership.user_id == user.id)
-    return (
-        select(Grant.permission)
-        .where((Grant.role == user.role) | Grant.role.in_(additional))
-        .distinct()
+    return select(Role.name).where(
+        Role.enabled, (Role.name == user.role) | Role.name.in_(additional)
     )
+
+
+def permissions(user: User) -> Select[tuple[str]]:
+    return select(Grant.permission).where(Grant.role.in_(active_roles(user))).distinct()
 
 
 active = User.enabled & (User.suspended_until.is_(None) | (User.suspended_until <= func.now()))
@@ -103,10 +107,15 @@ async def check_permission(user: User, session: Session, permission: str) -> Non
         raise Problem(Error.FORBIDDEN, "Permission denied")
 
 
-def require(permission: str) -> params.Depends:
+def require(
+    permission: str, *, source: tuple[str, Callable[[User], Select[Any]]] | None = None
+) -> params.Depends:
     async def check(user: Current, session: Session) -> None:
         await check_permission(user, session, permission)
 
+    if source:
+        name, projection = source
+        vars(check)["analytics"] = (name, permission, projection)
     return params.Depends(check, scope="function")
 
 
@@ -175,20 +184,27 @@ async def login(body: Credentials, request: Request, response: Response) -> Resu
     db: Database = request.app.state.db
     request.state.actor = body.username
     ip = request.client.host if request.client else None
-    async with db.sessions() as session:
-        failed = await session.scalar(
-            select(func.count())
-            .select_from(Audit)
-            .where(
-                Audit.action == "POST /api/auth/login",
-                Audit.status.in_([400, 401]),
-                Audit.created > func.now() - timedelta(minutes=5),
-                Audit.ip == ip,
-                Audit.username == body.username,
+    limits = [
+        (f"account:{ip}:{body.username}", db.settings.login_attempts),
+        (f"ip:{ip}", db.settings.login_attempts * 20),
+    ]
+    async with db.sessions.begin() as session:
+        expired = LoginLimit.expires <= func.now()
+        until = func.now() + timedelta(minutes=5)
+        for key_name, limit in limits:
+            reserve = insert(LoginLimit).values(key=key_name, attempts=1, expires=until)
+            reserved = await session.scalar(
+                reserve.on_conflict_do_update(
+                    index_elements=[LoginLimit.key],
+                    set_={
+                        "attempts": case((expired, 1), else_=LoginLimit.attempts + 1),
+                        "expires": case((expired, until), else_=LoginLimit.expires),
+                    },
+                    where=expired | (LoginLimit.attempts < limit),
+                ).returning(LoginLimit.key)
             )
-        )
-        if failed and failed >= db.settings.login_attempts:
-            raise Problem(Error.RATE_LIMIT, "Please retry later")
+            if not reserved:
+                raise Problem(Error.RATE_LIMIT, "Please retry later")
     if db.settings.captcha:
         async with db.sessions.begin() as session:
             answer = await session.scalar(
@@ -226,17 +242,25 @@ async def login(body: Credentials, request: Request, response: Response) -> Resu
     expires = datetime.now(UTC) + timedelta(hours=db.settings.session_hours)
     async with db.sessions.begin() as session:
         current = await session.scalar(
-            select(User.id)
+            select(User)
             .where(User.id == user.id, active, User.password_hash == encoded)
             .with_for_update()
         )
         if not current:
             raise unauthorized()
+        current.last_login_at = datetime.now(UTC)
+        current.last_login_ip = ip
         await session.execute(
             delete(LoginSession).where(
                 LoginSession.user_id == user.id, LoginSession.expires_at <= func.now()
             )
         )
+        for key_name, _ in limits:
+            await session.execute(
+                update(LoginLimit)
+                .where(LoginLimit.key == key_name, LoginLimit.attempts > 0)
+                .values(attempts=LoginLimit.attempts - 1)
+            )
         session.add(
             LoginSession(
                 ip=ip,

@@ -2,6 +2,7 @@
 
 import operator
 import re
+from decimal import Decimal
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field, TypeAdapter, ValidationError
@@ -27,6 +28,8 @@ from iboot.models import (
 
 from .business import Resource
 from .catalog import Kind
+from .data_scope import visibility
+from .files import visible_files
 
 
 class Join(BaseModel, extra="forbid"):
@@ -65,12 +68,19 @@ class Plan(BaseModel, extra="forbid"):
 
 
 def sources(
-    settings: Settings, grants: set[str], resources: dict[str, Resource], admin: bool
+    settings: Settings,
+    grants: set[str],
+    resources: dict[str, Resource],
+    admin: bool,
+    user_id: int | None = None,
+    department_id: int | None = None,
 ) -> dict[str, Subquery]:
     tables: dict[str, Subquery] = {}
 
     def add(name: str, query: Any, permission: str = "") -> None:
         if (permission or name) + ":read" in grants:
+            if name in tables:
+                raise ValueError(f"Duplicate source: {name}")
             tables[name] = query.subquery(name)
 
     add(
@@ -86,7 +96,12 @@ def sources(
         ),
     )
     add("memberships", select(Membership.user_id, Membership.role), "users")
-    add("roles", select(Role.name).where(true() if admin else Role.name != "admin"))
+    add(
+        "roles",
+        select(Role.name, Role.display_name, Role.enabled, Role.position).where(
+            true() if admin else Role.name != "admin"
+        ),
+    )
     add(
         "grants",
         select(Grant.role, Grant.permission).where(
@@ -103,7 +118,16 @@ def sources(
     )
     add(
         "audit",
-        select(Audit.id, Audit.username, Audit.action, Audit.status, Audit.created, Audit.trace),
+        select(
+            Audit.id,
+            Audit.username,
+            Audit.action,
+            Audit.module,
+            Audit.operation,
+            Audit.status,
+            Audit.created,
+            Audit.trace,
+        ),
     )
     add(
         "login",
@@ -114,7 +138,12 @@ def sources(
     add("jobs", select(Job.name, Job.cron, Job.description, Job.enabled))
     add("runs", select(Run.id, Run.name, Run.started, Run.success), "jobs")
     if settings.upload:
-        add("files", select(Upload.id, Upload.name, Upload.owner, Upload.size))
+        add(
+            "files",
+            select(Upload.id, Upload.name, Upload.owner, Upload.size).where(
+                visible_files(admin, user_id)
+            ),
+        )
     if settings.rules:
         add("rules", select(Rule.id, Rule.mode, Rule.requests, Rule.seconds, Rule.enabled))
     if settings.products:
@@ -135,25 +164,28 @@ def sources(
         if kind in {Kind.entries, Kind.notices}:
             columns.append(Catalog.value)
         add(kind.value, select(*columns).where(Catalog.kind == kind.value))
-    sensitive = re.compile("password|passwd|psd|secret|token|private_?key|api_?key", re.I)
     for name, resource in resources.items():
         table = resource.table
-        add(
-            name,
-            select(
-                table.c.id,
-                *(table.c[k] for k in resource.spec.fields if not sensitive.search(k)),
-            ),
+        visible = resource.fields
+        query = select(
+            table.c.id,
+            *(table.c[k] for k in visible),
         )
+        condition = visibility(resource, user_id, department_id)
+        query = query.where(condition)
+        add(name, query)
         child = resource.detail
         if child is not None:
+            child_query = select(
+                child.c.id,
+                child.c[resource.foreign],
+                *(child.c[k] for k in resource.detail_fields),
+            )
+            parents = select(table.c.id).where(condition)
+            child_query = child_query.where(child.c[resource.foreign].in_(parents))
             add(
                 name + "_details",
-                select(
-                    child.c.id,
-                    child.c[resource.foreign],
-                    *(child.c[k] for k in resource.detail_fields if not sensitive.search(k)),
-                ),
+                child_query,
                 name,
             )
     return tables
@@ -181,6 +213,27 @@ def predicate(column: Any, condition: Condition, question: str | None = None) ->
         and not re.fullmatch(r"[0-9]{4}(-[0-9]{2}){0,2}", value)
     ):
         raise invalid()
+    if question is not None:
+        if isinstance(value, bool):
+            terms = (
+                ("true", "启用", "成功", "是", "1")
+                if value
+                else ("false", "禁用", "停用", "失败", "否", "0")
+            )
+            if not any(term in question.lower() for term in terms):
+                raise invalid()
+        elif isinstance(value, (int, float, Decimal)):
+            numbers = re.findall(r"-?[0-9]+(?:\.[0-9]+)?", question)
+            status = column.name == "status" and getattr(column.table, "name", None) in {
+                "audit",
+                "login",
+            }
+            mapped = status and (
+                ("失败" in question and value == 400 and op == "ge")
+                or ("成功" in question and value == 200 and op == "eq")
+            )
+            if not mapped and not any(Decimal(n) == Decimal(str(value)) for n in numbers):
+                raise invalid()
     if op in {"contains", "starts"}:
         if not isinstance(column.type, String):
             raise invalid()
@@ -312,7 +365,7 @@ def compile_plan(
     for cond in plan.having:
         if cond.field not in result:
             raise invalid()
-        query = query.having(predicate(result[cond.field], cond))
+        query = query.having(predicate(result[cond.field], cond, question))
     order = plan.order or next(iter(metrics or result))
     sort = column(order) if plan.fields and order not in result else result.get(order)
     if sort is None:

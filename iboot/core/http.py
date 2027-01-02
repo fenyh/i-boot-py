@@ -71,7 +71,11 @@ WRITES = {"POST", "PUT", "DELETE", "PATCH"}
 
 
 def audit_event(request: Request, status: int) -> Audit:
+    route = request.scope.get("route")
+    tags = getattr(route, "tags", None)
     return Audit(
+        module=str(tags[0])[:80] if tags else "",
+        operation=(getattr(route, "summary", None) or getattr(route, "name", ""))[:120],
         username=getattr(request.state, "actor", ""),
         ip=request.client.host if request.client else None,
         agent=request.headers.get("user-agent", "")[:256],
@@ -84,6 +88,10 @@ def audit_event(request: Request, status: int) -> Audit:
 
 
 def install_http(app: FastAPI) -> None:
+    app.state.started = perf_counter()
+    app.state.requests = app.state.failures = 0
+    app.state.elapsed = 0.0
+
     @app.middleware("http")
     async def trace(request: Request, call_next: RequestResponseEndpoint) -> Response:
         request.state.trace_id = uuid4().hex
@@ -94,6 +102,17 @@ def install_http(app: FastAPI) -> None:
             response: Response
             rule = flow.rules.get(request.url.path)
             try:
+                content_length = request.headers.get("content-length")
+                too_large = False
+                if request.url.path.startswith("/api/files") and content_length:
+                    try:
+                        too_large = (
+                            int(content_length) > request.app.state.db.settings.upload_max_bytes
+                        )
+                    except ValueError:
+                        too_large = True
+                if too_large:
+                    raise Problem(Error.FILE_TOO_LARGE, "Request body is too large")
                 if rule and rule.mode != "hot" and not await flow.allowed(request.url.path):
                     response = failure(request, 429, Error.RATE_LIMIT, "Too many requests")
                 else:
@@ -113,6 +132,9 @@ def install_http(app: FastAPI) -> None:
                         session.add(audit_event(request, response.status_code))
                 except Exception:
                     logger.exception("Could not persist audit event")
+            app.state.requests += 1
+            app.state.failures += int(response.status_code >= 500)
+            app.state.elapsed += perf_counter() - started
             logger.info(
                 "%s %s %d %.1fms",
                 request.method,
@@ -121,6 +143,13 @@ def install_http(app: FastAPI) -> None:
                 (perf_counter() - started) * 1000,
             )
             response.headers["X-Trace-Id"] = request.state.trace_id
+            response.headers.setdefault("X-Content-Type-Options", "nosniff")
+            response.headers.setdefault("Referrer-Policy", "same-origin")
+            response.headers.setdefault("X-Frame-Options", "DENY")
+            response.headers.setdefault(
+                "Content-Security-Policy",
+                "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'",
+            )
             return response
         finally:
             trace_id.reset(token)

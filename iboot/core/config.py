@@ -26,6 +26,7 @@ class Settings(BaseSettings):
     login_key: Path | None = None
     captcha: bool = False
     upload: bool = False
+    upload_dir: Path = Path("uploads")
     products: bool = True
     api_only: bool = False
     admin_web: bool = True
@@ -33,6 +34,11 @@ class Settings(BaseSettings):
     assistant_key: SecretStr | None = None
     search_url: str | None = None
     assistant_model: str = "default"
+    assistant_concurrency: int = Field(2, ge=1)
+    upload_max_bytes: int = Field(64 * 1024 * 1024, ge=1)
+    cleanup_batch_size: int = Field(10000, ge=1)
+    audit_retention_days: int | None = Field(None, ge=1)
+    run_retention_days: int | None = Field(None, ge=1)
 
 
 def hidden_permissions(settings: Settings) -> set[str]:

@@ -5,7 +5,6 @@ from sqlalchemy import (
     ForeignKey,
     Identity,
     Index,
-    LargeBinary,
     String,
     UniqueConstraint,
     func,
@@ -17,6 +16,10 @@ from iboot.core.database import Base
 
 class Role(Base):
     __tablename__ = "roles"
+    display_name: Mapped[str] = mapped_column(String(80), server_default="")
+    enabled: Mapped[bool] = mapped_column(server_default="true")
+    position: Mapped[int] = mapped_column(server_default="0")
+    remark: Mapped[str] = mapped_column(String(500), server_default="")
 
     name: Mapped[str] = mapped_column(String(40), primary_key=True)
 
@@ -30,6 +33,28 @@ class Grant(Base):
     permission: Mapped[str] = mapped_column(String(80), primary_key=True)
 
 
+class RoleMenu(Base):
+    __tablename__ = "role_menus"
+
+    role: Mapped[str] = mapped_column(
+        ForeignKey("roles.name", ondelete="CASCADE"), primary_key=True
+    )
+    menu_id: Mapped[int] = mapped_column(
+        ForeignKey("catalog.id", ondelete="CASCADE"), primary_key=True
+    )
+
+
+class RoleMenuHidden(Base):
+    __tablename__ = "role_menu_hidden"
+
+    role: Mapped[str] = mapped_column(
+        ForeignKey("roles.name", ondelete="CASCADE"), primary_key=True
+    )
+    menu_id: Mapped[int] = mapped_column(
+        ForeignKey("catalog.id", ondelete="CASCADE"), primary_key=True
+    )
+
+
 class Membership(Base):
     __tablename__ = "memberships"
     user_id: Mapped[int] = mapped_column(
@@ -40,6 +65,12 @@ class Membership(Base):
 
 class User(Base):
     __tablename__ = "users"
+    nickname: Mapped[str] = mapped_column(String(80), server_default="")
+    phone: Mapped[str] = mapped_column(String(32), server_default="")
+    email: Mapped[str] = mapped_column(String(254), server_default="")
+    remark: Mapped[str] = mapped_column(String(500), server_default="")
+    last_login_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    last_login_ip: Mapped[str | None] = mapped_column(String(64))
 
     id: Mapped[int] = mapped_column(primary_key=True)
     username: Mapped[str] = mapped_column(String(64), unique=True)
@@ -67,6 +98,16 @@ class LoginSession(Base):
 
 class Catalog(Base):
     __tablename__ = "catalog"
+    remark: Mapped[str] = mapped_column(String(500), server_default="")
+    leader: Mapped[str] = mapped_column(String(80), server_default="")
+    phone: Mapped[str] = mapped_column(String(32), server_default="")
+    email: Mapped[str] = mapped_column(String(254), server_default="")
+    category: Mapped[str] = mapped_column(String(40), server_default="")
+    icon: Mapped[str] = mapped_column(String(40), server_default="")
+    component: Mapped[str] = mapped_column(String(120), server_default="")
+    external_url: Mapped[str] = mapped_column(String(500), server_default="")
+    visible: Mapped[bool] = mapped_column(server_default="true")
+    permission: Mapped[str] = mapped_column(String(80), server_default="")
     __table_args__ = (UniqueConstraint("kind", "code", name="uq_catalog_code"),)
     id: Mapped[int] = mapped_column(primary_key=True)
     kind: Mapped[str] = mapped_column(String(24))
@@ -80,6 +121,8 @@ class Catalog(Base):
 
 class Audit(Base):
     __tablename__ = "audit"
+    module: Mapped[str] = mapped_column(String(80), server_default="")
+    operation: Mapped[str] = mapped_column(String(120), server_default="")
     __table_args__ = (Index("ix_audit_login", "username", "ip", "created"),)
     id: Mapped[int] = mapped_column(primary_key=True)
     created: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
@@ -93,12 +136,21 @@ class Audit(Base):
     trace: Mapped[str] = mapped_column(index=True)
 
 
+class LoginLimit(Base):
+    __tablename__ = "login_limits"
+    key: Mapped[str] = mapped_column(primary_key=True)
+    attempts: Mapped[int]
+    expires: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
 class Upload(Base):
     __tablename__ = "uploads"
     id: Mapped[int] = mapped_column(primary_key=True)
     name: Mapped[str]
     owner: Mapped[str]
-    content: Mapped[bytes] = mapped_column(LargeBinary, deferred=True)
+    owner_id: Mapped[int | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"))
+    shared: Mapped[bool] = mapped_column(server_default="false")
+    path: Mapped[str] = mapped_column(String(255))
     size: Mapped[int]
 
 
@@ -141,6 +193,8 @@ class Challenge(Base):
 
 class UploadSession(Base):
     __tablename__ = "upload_sessions"
+    shared: Mapped[bool] = mapped_column(server_default="false")
+    version: Mapped[int] = mapped_column(server_default="0")
     key: Mapped[str] = mapped_column(primary_key=True)
     owner_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"))
     name: Mapped[str]
@@ -154,4 +208,4 @@ class UploadPart(Base):
         ForeignKey("upload_sessions.key", ondelete="CASCADE"), primary_key=True
     )
     number: Mapped[int] = mapped_column(primary_key=True)
-    content: Mapped[bytes] = mapped_column(LargeBinary)
+    size: Mapped[int]

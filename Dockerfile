@@ -6,6 +6,7 @@ COPY iboot iboot
 COPY migrations migrations
 COPY alembic.ini .
 ENV PATH="/app/.venv/bin:$PATH" PYTHONDONTWRITEBYTECODE=1
+RUN mkdir /app/uploads && chown 65532:65532 /app/uploads
 USER 65532:65532
 EXPOSE 8000
 CMD ["uvicorn","iboot.main:create_app","--factory","--host","0.0.0.0","--port","8000"]

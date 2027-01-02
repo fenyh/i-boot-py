@@ -16,19 +16,43 @@ from iboot.models import User
 from iboot.modules.product_model import Product
 
 
-async def test_no_connection_held_during_password_check(live: FastAPI) -> None:
+@pytest.mark.parametrize("operation", ["login", "create", "reset"])
+async def test_no_connection_held_during_password_check(live: FastAPI, operation: str) -> None:
     db: Database = live.state.db
     username = uuid4().hex
     password = uuid4().hex
     assert await create_user(db, username, password, "admin")
     holders = range(int(password_workers.total_tokens))
     try:
-        for i in holders:
-            await password_workers.acquire_on_behalf_of(i)
         async with AsyncClient(transport=ASGITransport(app=live), base_url="http://test") as client:
-            task = asyncio.create_task(
-                client.post("/api/auth/login", json={"username": username, "password": password})
-            )
+            headers: dict[str, str] = {}
+            target = None
+            if operation != "login":
+                login = await client.post(
+                    "/api/auth/login", json={"username": username, "password": password}
+                )
+                headers = {"Authorization": "Bearer " + login.json()["data"]["access_token"]}
+                async with db.sessions() as session:
+                    target = await session.scalar(select(User.id).where(User.username == username))
+            for i in holders:
+                await password_workers.acquire_on_behalf_of(i)
+            if operation == "login":
+                request = client.post(
+                    "/api/auth/login", json={"username": username, "password": password}
+                )
+            elif operation == "create":
+                request = client.post(
+                    "/api/users",
+                    headers=headers,
+                    json={"username": uuid4().hex, "password": password, "role": "viewer"},
+                )
+            else:
+                request = client.put(
+                    f"/api/users/{target}/password",
+                    headers=headers,
+                    json={"password": password},
+                )
+            task = asyncio.create_task(request)
             try:
                 async with asyncio.timeout(5):
                     while not password_workers.statistics().tasks_waiting:  # noqa: ASYNC110 - AnyIO exposes statistics, not a wait event
@@ -37,7 +61,7 @@ async def test_no_connection_held_during_password_check(live: FastAPI) -> None:
             finally:
                 for i in holders:
                     password_workers.release_on_behalf_of(i)
-                assert (await task).status_code == 200
+                assert (await task).is_success
     finally:
         async with db.sessions.begin() as session:
             await session.execute(delete(User).where(User.username == username))
@@ -97,3 +121,20 @@ async def test_price(admin: AsyncClient, price: str) -> None:
     assert created == (await admin.get(f"/api/products/{created['id']}")).json()["data"]
     assert len(created["price"].split(".")[1]) == 2
     assert (await admin.get("/api/products?pageIndex=5")).json()["data"]["list"] == []
+
+
+def test_route_collision() -> None:
+    from iboot.main import register_routes
+
+    app = FastAPI()
+
+    @app.get("/api/items/{id}")
+    async def first(id: int) -> int:
+        return id
+
+    @app.get("/api/items/{key}")
+    async def second(key: int) -> int:
+        return key
+
+    with pytest.raises(ValueError, match="Duplicate route"):
+        register_routes(app)

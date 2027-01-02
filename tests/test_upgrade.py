@@ -11,15 +11,16 @@ from iboot.generate import merge_business, project, release
 from iboot.modules.business import read_specs
 
 
-def test_business_upgrade(tmp_path: Path) -> None:
+@pytest.mark.parametrize("base", ["0202", "0300"])
+def test_business_upgrade(tmp_path: Path, base: str) -> None:
     target = tmp_path / "app"
     project(target, False)
     versions = target / "migrations/versions"
     old = versions / "order.py"
-    old.write_text('revision="order"\ndown_revision="0202"\n')
+    old.write_text(f'revision="order"\ndown_revision="{base}"\n')
     original = old.read_bytes()
     scripts = ScriptDirectory(str(target / "migrations"))
-    assert set(scripts.get_heads()) == {"0300", "order"}
+    assert set(scripts.get_heads()) == {ScriptDirectory("migrations").get_current_head(), "order"}
     merge_business(target)
     merge_business(target)
     assert old.read_bytes() == original
@@ -31,6 +32,18 @@ def test_business_upgrade(tmp_path: Path) -> None:
     with zipfile.ZipFile(archive) as bundle:
         assert "iboot/static/api.js" in bundle.namelist()
         assert ".env" not in bundle.namelist()
+
+
+def test_unrelated_heads_are_not_merged(tmp_path: Path) -> None:
+    target = tmp_path / "app"
+    project(target, False)
+    versions = target / "migrations/versions"
+    for path in versions.glob("030*.py"):
+        path.unlink()
+    (versions / "unrelated.py").write_text('revision="unrelated"\ndown_revision="9d80fe2c1a2e"\n')
+    (versions / "third.py").write_text('revision="third"\ndown_revision="9d80fe2c1a2e"\n')
+    with pytest.raises(SystemExit, match="Review unrelated migration heads"):
+        merge_business(target)
 
 
 def test_legacy_detail_requires_explicit_fields(tmp_path: Path) -> None:

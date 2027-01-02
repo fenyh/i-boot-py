@@ -78,10 +78,17 @@ def merge_business(target: Path) -> None:
     heads = sorted(scripts.get_heads())
     if len(heads) < 2:
         return
-    if len(heads) != 2 or "0300" not in heads:
+    if len(heads) != 2:
         raise SystemExit(f"Review unrelated migration heads: {heads}")
-    other = next(h for h in heads if h != "0300")
-    if not any(r.revision in {"0202", "0203"} for r in scripts.iterate_revisions(other, "base")):
+    framework = [h for h in heads if len(h) == 4 and h.isdecimal()]
+    if len(framework) != 1:
+        raise SystemExit(f"Review unrelated migration heads: {heads}")
+    other = next(h for h in heads if h != framework[0])
+    ancestors = {r.revision for r in scripts.iterate_revisions(framework[0], "base")}
+    if not any(
+        r.revision in ancestors and len(r.revision) == 4
+        for r in scripts.iterate_revisions(other, "base")
+    ):
         raise SystemExit("Unknown migration branch")
     revision = uuid4().hex[:12]
     path = target / "migrations" / "versions" / f"{revision}_merge_framework.py"
@@ -138,6 +145,8 @@ def describe(table: Table, foreign: str = "") -> dict[str, dict[str, Any]]:
     fields = {}
     for column in table.columns:
         if column.name in {"id", foreign}:
+            continue
+        if re.search("password|passwd|psd|secret|token|private_?key|api_?key", column.name, re.I):
             continue
         kind = {
             "str": "text",
@@ -230,6 +239,7 @@ def write_descriptor(table: Table, args: argparse.Namespace, root: Path, dest: P
             if (
                 other is None
                 or "id" not in other.c
+                or re.search("password|passwd|psd|secret|token|private_?key|api_?key", label, re.I)
                 or label not in other.c
                 or other.c[label].type.python_type is not str
             ):
@@ -245,6 +255,12 @@ def write_descriptor(table: Table, args: argparse.Namespace, root: Path, dest: P
         "detail_fields": detail_fields,
         "logical_detail": bool(args.detail and not detail.c[foreign].foreign_keys),
     }
+    if (scope := getattr(args, "data_scope", "all")) != "all":
+        owner = getattr(args, "owner_field", None)
+        if owner not in fields or table.c[owner].type.python_type is not int:
+            raise SystemExit("Expected an exposed integer owner field")
+        spec["data_scope"] = scope
+        spec["owner_field"] = owner
     content = json.dumps(spec, indent=2, ensure_ascii=False) + "\n"
     if args.design:
         if args.design == "-":
@@ -265,11 +281,11 @@ down_revision = "{head}"
 
 
 def upgrade() -> None:
-    op.execute("INSERT INTO role_permissions VALUES ('admin','{args.table}:read'),('admin','{args.table}:write') ON CONFLICT DO NOTHING")
+    op.execute("INSERT INTO role_permissions VALUES ('admin','{args.table}:read'),('admin','{args.table}:write'),('admin','{args.table}:delete') ON CONFLICT DO NOTHING")
 
 
 def downgrade() -> None:
-    op.execute("DELETE FROM role_permissions WHERE permission IN ('{args.table}:read','{args.table}:write')")
+    op.execute("DELETE FROM role_permissions WHERE permission IN ('{args.table}:read','{args.table}:write','{args.table}:delete')")
 """
     dest.parent.mkdir(exist_ok=True)
     with dest.open("x") as output:
@@ -309,6 +325,12 @@ def main() -> None:
     crud.add_argument("--field", action="append", default=[])
     crud.add_argument("--detail")
     crud.add_argument("--logical-detail", action="store_true")
+    crud.add_argument(
+        "--data-scope",
+        choices=["all", "self", "department", "department_tree"],
+        default="all",
+    )
+    crud.add_argument("--owner-field")
     crud.add_argument("--ai")
     crud.add_argument("--design", nargs="?", const="-")
     args = cli.parse_args()

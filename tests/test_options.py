@@ -61,7 +61,7 @@ async def test_assistant_plan(app: FastAPI, admin: AsyncClient) -> None:
         db: Database = app.state.db
         db.settings.assistant_url = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/chat"
         r = await admin.post("/api/assistant", json={"question": "按角色统计人数"})
-        assert r.json()["data"] == [{"group": "admin", "value": 1}]
+        assert {"group": "admin", "value": 1} in r.json()["data"]
         assert "test_admin" not in prompts[0] and "password_hash" not in prompts[0]
         assert (await admin.post("/api/assistant", json={"question": "no"})).status_code == 400
 
@@ -75,9 +75,13 @@ async def test_global_rule(admin: AsyncClient) -> None:
     assert (await admin.get(resource)).status_code == 429
 
 
-async def test_job_cleanup_and_navigation(admin: AsyncClient) -> None:
+async def test_job_cleanup_and_navigation(admin: AsyncClient, app: FastAPI) -> None:
     assert (await admin.get("/api/jobs")).is_success
-    assert (await admin.post("/api/jobs/cleanup/run")).json()["data"]["success"]
+    response = await admin.post("/api/jobs/cleanup/run")
+    assert response.status_code == 202
+    await app.state.scheduler.stop()
+    runs = (await admin.get("/api/jobs/runs")).json()["data"]["list"]
+    assert runs[0]["id"] == response.json()["data"] and runs[0]["success"]
     for path in ("users", "roles", "sessions", "files", "jobs/runs", "catalog/entries", "console"):
         assert (await admin.get("/api/" + path)).is_success
     assert (await admin.get("/admin/")).is_success

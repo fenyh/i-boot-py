@@ -22,16 +22,19 @@ def framework_defaults(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.setattr(business, "folder", tmp_path / "resources")
     for key in ("CAPTCHA", "API_ONLY", "SCHEDULER"):
         monkeypatch.setenv("IBOOT_" + key, "false")
+    monkeypatch.delenv("IBOOT_AUDIT_RETENTION_DAYS", raising=False)
+    monkeypatch.delenv("IBOOT_RUN_RETENTION_DAYS", raising=False)
     monkeypatch.setenv("IBOOT_PRODUCTS", "true")
     monkeypatch.setenv("IBOOT_ADMIN_WEB", "true")
 
 
 @pytest.fixture
-async def app() -> AsyncIterator[FastAPI]:
+async def app(tmp_path: Path) -> AsyncIterator[FastAPI]:
     url = os.environ["IBOOT_TEST_DATABASE_URL"]
     app = create_app(
         Settings(
             database_url=SecretStr(url),
+            upload_dir=tmp_path / "uploads",
             assistant_url="http://127.0.0.1",
             redis_url=SecretStr(os.environ["IBOOT_TEST_REDIS_URL"])
             if os.getenv("IBOOT_TEST_REDIS_URL")
@@ -76,10 +79,11 @@ async def admin(app: FastAPI, client: AsyncClient) -> AsyncClient:
 
 
 @pytest.fixture
-async def live() -> AsyncIterator[FastAPI]:
+async def live(tmp_path: Path) -> AsyncIterator[FastAPI]:
     app = create_app(
         Settings(
             database_url=SecretStr(os.environ["IBOOT_TEST_DATABASE_URL"]),
+            upload_dir=tmp_path / "uploads",
             pool_size=1,
             max_overflow=0,
             pool_timeout=1,

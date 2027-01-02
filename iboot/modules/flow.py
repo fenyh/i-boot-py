@@ -10,9 +10,11 @@ from redis.exceptions import RedisError
 from sqlalchemy import delete, select
 from sqlalchemy.dialects.postgresql import insert
 
-from iboot.core.database import Database, Session
+from iboot.core.cache import Cache
+from iboot.core.database import Database, Session, after_commit
 from iboot.core.errors import Error
 from iboot.core.http import Problem, Result
+from iboot.core.pagination import Paging
 from iboot.models import Catalog, Rule
 
 from .auth import require
@@ -44,13 +46,13 @@ class RuleView(Policy):
 
 
 class Flow:
-    def __init__(self, db: Database):
+    def __init__(self, db: Database, cache: Cache):
         self.db = db
         url = db.settings.redis_url
         self.redis = Redis.from_url(url.get_secret_value(), socket_timeout=3) if url else None
         self.rules: dict[str, Policy] = {}
         self.counts: dict[str, tuple[int, int]] = {}
-        self.cache: dict[tuple[str, str], Any] = {}
+        self.cache = cache
         self.hot_paths = {AREA}
         self.client = httpx.AsyncClient(timeout=30, trust_env=False)
 
@@ -59,14 +61,10 @@ class Flow:
             rules = await session.scalars(select(Rule).where(Rule.enabled))
             self.rules = {r.resource: Policy.model_validate(r, from_attributes=True) for r in rules}
         self.counts.clear()
-        self.cache.clear()
 
     def remove(self, resource: str) -> None:
         self.rules.pop(resource, None)
         self.counts.pop(resource, None)
-        for key in list(self.cache):
-            if key[0] == resource:
-                del self.cache[key]
 
     def apply(self, rule: Policy) -> None:
         self.remove(rule.resource)
@@ -77,16 +75,15 @@ class Flow:
         rule = self.rules.get(path)
         if not rule or rule.mode != "hot":
             return await load()
-        key = (path, scope)
+        version = await self.cache.version(path)
+        key = f"iboot:hot:{path}:{version}:{scope}"
         if not await self.allowed(path):
-            if key not in self.cache:
+            cached: T | None = await self.cache.get(key)
+            if cached is None:
                 raise Problem(Error.RATE_LIMIT, "Too many requests")
-            value: T = self.cache[key]
-            return value
+            return cached
         value = await load()
-        if len(self.cache) >= 256:
-            self.cache.pop(next(iter(self.cache)))
-        self.cache[key] = value
+        await self.cache.set(key, value, ttl=600)
         return value
 
     async def outbound(self, method: str, url: str, **kwargs: Any) -> httpx.Response:
@@ -138,22 +135,24 @@ async def save(body: Policy, session: Session, request: Request) -> Result[None]
         .values(**values)
         .on_conflict_do_update(index_elements=[Rule.resource], set_=values)
     )
-    await session.commit()
-    request.app.state.flow.apply(body)
+    after_commit(request, lambda: request.app.state.flow.apply(body))
+    after_commit(request, lambda: request.app.state.cache.invalidate(body.resource))
     return Result(data=None)
 
 
 @router.delete("/{key}", dependencies=[require("rules:write")])
 async def remove(key: int, request: Request, session: Session) -> Result[None]:
     resource = await session.scalar(delete(Rule).where(Rule.id == key).returning(Rule.resource))
-    await session.commit()
     if resource:
-        request.app.state.flow.remove(resource)
+        after_commit(request, lambda: request.app.state.cache.invalidate(resource))
+        after_commit(request, lambda: request.app.state.flow.remove(resource))
     return Result(data=None)
 
 
 @public.get("/areas")
-async def areas(request: Request, session: Session) -> Result[list[dict[str, object]]]:
+async def areas(
+    request: Request, session: Session, params: Paging
+) -> Result[list[dict[str, object]]]:
     flow: Flow = request.app.state.flow
 
     async def load() -> list[dict[str, object]]:
@@ -161,10 +160,14 @@ async def areas(request: Request, session: Session) -> Result[list[dict[str, obj
             select(Catalog.id, Catalog.name, Catalog.code, Catalog.parent_id)
             .where(Catalog.kind == "areas", Catalog.enabled)
             .order_by(Catalog.position, Catalog.id)
+            .offset((params.page_index - 1) * params.page_size)
+            .limit(params.page_size)
         )
         return [dict(row) for row in rows.mappings()]
 
-    return Result(data=await flow.cached(AREA, load, scope="public"))
+    return Result(
+        data=await flow.cached(AREA, load, scope=f"public:{params.page_index}:{params.page_size}")
+    )
 
 
 @public.get("/areas/{key}")

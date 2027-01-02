@@ -2,11 +2,19 @@
 
 [![CI](https://github.com/fenyh/i-boot-py/actions/workflows/ci.yml/badge.svg)](https://github.com/fenyh/i-boot-py/actions/workflows/ci.yml) · [Apache-2.0](LICENSE) · [贡献指南](CONTRIBUTING.md)
 
-**0.3.0 · Python 3.13 / 3.14 · FastAPI · SQLAlchemy 2 · PostgreSQL**
+**0.4.0 · Python 3.13 / 3.14 · FastAPI · SQLAlchemy 2 · PostgreSQL**
 
 参考 [i-boot4](https://github.com/fenyh/i-boot4) 的异步管理系统脚手架。登录后可以直接管理用户、角色、部门、岗位、菜单、区域、字典、系统参数和公告；从已有业务表生成接口、管理表单和权限迁移。管理台由 FastAPI 同源提供，无需前端构建。
 
 [从表生成页面](docs/开发与生成.md) · [配置和部署](docs/部署.md) · [版本记录](CHANGELOG.md) · [安全反馈](SECURITY.md)
+
+## 0.4.0 主要变化
+
+- 生成业务可按本人、本部门或部门及下级限制数据范围。列表、关联选项、Excel 导出和 AI 查询共用可见范围。
+- 角色可停用，可单独配置菜单和删除权限。上传文件默认私有，文件内容和分片存放在磁盘上，数据库记录相对路径和元数据。
+- 管理台新增 Excel 导入导出和应用监控。业务扩展可自定义查询条件和保存前处理。
+
+从旧版升级请先阅读[升级步骤](#升级到-040)，尤其是上传目录和未完成分片的处理。
 
 ## 本地启动
 
@@ -56,7 +64,10 @@ uv run uvicorn iboot.main:create_app --factory --reload
 | `POST /api/auth/login` | 登录，返回可撤销的 Bearer 令牌 |
 | `GET /api/auth/me`、`POST /api/auth/logout` | 查看当前账号、注销当前令牌 |
 | `GET /api/products`、`GET /api/products/{product_id}` | `product:read`，viewer 和 admin |
-| `POST /api/products`、`PUT /api/products/{product_id}`、`DELETE /api/products/{product_id}` | `product:write`，admin |
+| `POST /api/products`、`PUT /api/products/{product_id}`、`POST /api/products/import` | `product:write`，admin |
+| `DELETE /api/products/{product_id}` | `product:delete`，admin |
+| `GET /api/products/export` | `product:read`，按筛选条件导出 Excel |
+| `GET /api/metrics` | `metrics:read`，查看当前进程指标 |
 
 HTTP 状态表示请求结果，业务成功码为 200。分页的 `size` 是符合条件的记录总数，`pages` 是总页数。错误时按 `code` 处理，排查时用 `traceId` 对应响应头 `X-Trace-Id`。
 
@@ -70,15 +81,16 @@ HTTP 状态表示请求结果，业务成功码为 200。分页的 `size` 是符
 
 ## 管理与运维
 
-- 用户权限取主角色和附加角色的并集。管理员可限时停用账号、撤销在线会话、查看登录及操作日志。菜单控制显示，接口独立鉴权。
+- 用户权限取已启用的主角色和附加角色的并集。管理员可限时停用账号、撤销在线会话、查看登录及操作日志。菜单控制显示，接口独立鉴权。
 - 任务支持五段 UTC Cron 和带秒的六段 Cron、参数、下次执行时间预览、手动执行和记录查询。自动执行需要单独开启。
+- 商品和生成的单表业务支持 [Excel 导入导出和业务扩展](docs/开发与生成.md#excel-和业务扩展)。应用监控、通用邮件和区域导入见[部署说明](docs/部署.md#管理和运维)。
 - 支持分片上传、图形验证码、登录加密和独立巡检。模型助手支持授权跨表统计、查询计划复核和明确选择的联网搜索。全局限流需要 Redis。配置见[部署说明](docs/部署.md)。
 - [业务生成器](docs/开发与生成.md)支持树形父子关系、字典、关联选项、范围过滤、图片、附件和主从表。复杂业务可参考[商品模块](iboot/modules/products.py)直接编写路由。
 
-从 0.2.0 更新，特别是已经生成业务模块的工程，请先阅读[迁移与权限变更](docs/部署.md#升级与可选配置)。
+## 升级到 0.4.0
 
-## 从 0.1 升级
-
-备份 PostgreSQL，停止旧服务，更新代码后运行 `uv sync --locked`、`uv run alembic upgrade head` 和 `uv run alembic check`，再启动新服务。迁移保留原账号、会话及商品，为内置角色初始化权限。若曾手动调整内置角色，请核对权限。Python 模块路径变更见[版本记录](CHANGELOG.md)。
+1. 暂停新上传，等待在途上传完成，停止服务并备份 PostgreSQL。**迁移 0304 会清空未完成的上传会话和分片**，已完成的文件会写入 `IBOOT_UPLOAD_DIR`（默认 `uploads`）。确保空间充足，迁移和运行服务使用同一个持久化目录。
+2. 更新代码，运行 `uv sync --locked`。有业务迁移的工程先按[迁移与权限变更](docs/部署.md#升级与可选配置)合并迁移头。
+3. 执行 `uv run alembic upgrade head` 和 `uv run alembic check`。核对自定义角色的删除权限及监控权限，确认旧文件可由管理员读取。后续备份需同时包含数据库和上传目录。
 
 本项目使用独立的数据库结构、管理台和路由，不能直接连接 i-boot4 的库。两者的功能边界见[开发说明](docs/开发与生成.md)。
