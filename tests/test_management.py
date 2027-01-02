@@ -1,3 +1,5 @@
+from pathlib import Path
+
 import pytest
 from fastapi import FastAPI
 from httpx import AsyncClient
@@ -82,7 +84,7 @@ async def test_monitor(client: AsyncClient) -> None:
     assert not await probe(client, HttpUrl("http://test/missing"))
 
 
-async def test_monitor_down_notification() -> None:
+async def test_monitor_down_notification(tmp_path: Path) -> None:
     import asyncio
     from unittest.mock import patch
 
@@ -100,6 +102,7 @@ async def test_monitor_down_notification() -> None:
         url = HttpUrl(f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/health")
         settings = MonitorSettings(
             targets={"shop": url},
+            dashboard=tmp_path / "monitor.html",
             mail_host="local",
             mail_from="a@example.org",
             mail_to="b@example.org",
@@ -108,10 +111,19 @@ async def test_monitor_down_notification() -> None:
         loop = asyncio.get_running_loop()
         with patch("iboot.monitor.smtplib.SMTP_SSL") as smtp:
             delivery = smtp.return_value.__enter__.return_value.send_message
-            delivery.side_effect = lambda message: loop.call_soon_threadsafe(sent.set)
+            settings.interval = 0.05  # type: ignore[assignment]
+
+            def deliver(message: object) -> None:
+                if delivery.call_count == 1:
+                    raise OSError("SMTP unavailable")
+                loop.call_soon_threadsafe(sent.set)
+
+            delivery.side_effect = deliver
             task = asyncio.create_task(watch(settings))
             try:
                 await asyncio.wait_for(sent.wait(), timeout=3)
+                assert "DOWN" in (tmp_path / "monitor.html").read_text()
+                assert delivery.call_count == 2
                 assert "shop: DOWN" in delivery.call_args.args[0].get_content()
             finally:
                 task.cancel()

@@ -1,6 +1,15 @@
 from datetime import datetime
 
-from sqlalchemy import DateTime, ForeignKey, Identity, LargeBinary, String, UniqueConstraint, func
+from sqlalchemy import (
+    DateTime,
+    ForeignKey,
+    Identity,
+    Index,
+    LargeBinary,
+    String,
+    UniqueConstraint,
+    func,
+)
 from sqlalchemy.orm import Mapped, mapped_column
 
 from iboot.core.database import Base
@@ -49,6 +58,8 @@ class LoginSession(Base):
     __table_args__ = (UniqueConstraint("id", name="uq_session_id"),)
 
     id: Mapped[int] = mapped_column(Identity())
+    ip: Mapped[str | None]
+    agent: Mapped[str | None]
     digest: Mapped[str] = mapped_column(String(64), primary_key=True)
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
@@ -69,11 +80,16 @@ class Catalog(Base):
 
 class Audit(Base):
     __tablename__ = "audit"
+    __table_args__ = (Index("ix_audit_login", "username", "ip", "created"),)
     id: Mapped[int] = mapped_column(primary_key=True)
     created: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     username: Mapped[str]
     action: Mapped[str]
     status: Mapped[int]
+    ip: Mapped[str | None]
+    agent: Mapped[str | None]
+    duration_ms: Mapped[int | None]
+    reason: Mapped[str | None]
     trace: Mapped[str] = mapped_column(index=True)
 
 
@@ -100,7 +116,9 @@ class Run(Base):
     id: Mapped[int] = mapped_column(primary_key=True)
     name: Mapped[str]
     started: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
-    success: Mapped[bool]
+    success: Mapped[bool | None]
+    finished: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    trigger: Mapped[str] = mapped_column(server_default="manual")
     result: Mapped[str]
 
 

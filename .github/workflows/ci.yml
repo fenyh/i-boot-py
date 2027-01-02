@@ -34,7 +34,7 @@ jobs:
       - run: uv run ruff check .
       - run: uv run ruff format --check .
       - run: uv run mypy iboot tests
-      - run: node --check iboot/static/app.js
+      - run: for script in iboot/static/*.js; do node --input-type=module --check < "$script" || exit 1; done
       - run: uv run alembic upgrade head
       - run: uv run alembic check
       - run: IBOOT_TEST_DATABASE_URL="$IBOOT_DATABASE_URL" uv run pytest --cov=iboot --cov-fail-under=80

@@ -1,6 +1,8 @@
 * {
   box-sizing: border-box;
 }
+nav summary { cursor:pointer; padding: 10px; }
+nav details { padding-left: 10px; }
 :root {
   font:
     14px/1.55 system-ui,

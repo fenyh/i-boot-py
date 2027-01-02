@@ -8,7 +8,7 @@ from sqlalchemy.dialects.postgresql import insert
 
 from iboot.core.database import Database, Settings
 from iboot.core.security import Username, hash_password
-from iboot.models import User
+from iboot.models import Catalog, User
 
 ROLES = ("admin", "viewer")
 
@@ -27,9 +27,41 @@ async def create_user(db: Database, username: str, password: str, role: str) -> 
 
 async def main() -> None:
     parser = argparse.ArgumentParser(description="Create an i-boot-py account")
-    parser.add_argument("username")
+    parser.add_argument("username", nargs="?")
+    parser.add_argument("--sample-areas", action="store_true")
     parser.add_argument("--role", choices=ROLES, default="viewer")
     args = parser.parse_args()
+    if args.sample_areas:
+        db = Database(Settings())
+        try:
+            async with db.sessions.begin() as session:
+                parent = None
+                for code, name in (
+                    ("demo01", "示例省"),
+                    ("demo0101", "示例市"),
+                    ("demo010101", "示例区"),
+                ):
+                    parent = await session.scalar(
+                        insert(Catalog)
+                        .values(
+                            kind="areas",
+                            code=code,
+                            name=name,
+                            value="",
+                            position=0,
+                            parent_id=parent,
+                            enabled=True,
+                        )
+                        .on_conflict_do_nothing()
+                        .returning(Catalog.id)
+                    )
+                    if parent is None:
+                        parser.error("Sample area already exists")
+        finally:
+            await db.engine.dispose()
+        return
+    if not args.username:
+        parser.error("Username required")
     try:
         TypeAdapter(Username).validate_python(args.username)
     except ValidationError:

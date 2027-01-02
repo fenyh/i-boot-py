@@ -16,7 +16,7 @@ from iboot.core.database import Database, Session
 from iboot.core.errors import Error
 from iboot.core.http import Problem, Result, errors
 from iboot.core.security import Username, hasher, password_workers
-from iboot.models import Challenge, Grant, LoginSession, Membership, User
+from iboot.models import Audit, Challenge, Grant, LoginSession, Membership, User
 
 router = APIRouter(prefix="/auth", tags=["Authentication"], responses=errors(401))
 Bearer = Annotated[HTTPAuthorizationCredentials | None, Depends(HTTPBearer(auto_error=False))]
@@ -82,15 +82,30 @@ async def current_user(request: Request, session: Session, bearer: Bearer) -> Us
 Current = Annotated[User, Depends(current_user, scope="function")]
 
 
+RESERVED = {
+    "users:write",
+    "users:create",
+    "users:delete",
+    "users:password",
+    "users:status",
+    "roles:write",
+    "roles:grant",
+    "menus:write",
+    "menus:read",
+    "rules:write",
+}
+
+
+async def check_permission(user: User, session: Session, permission: str) -> None:
+    if permission in RESERVED and user.role != "admin":
+        raise Problem(Error.FORBIDDEN, "Administrator required")
+    if not await session.scalar(permissions(user).where(Grant.permission == permission)):
+        raise Problem(Error.FORBIDDEN, "Permission denied")
+
+
 def require(permission: str) -> params.Depends:
     async def check(user: Current, session: Session) -> None:
-        if (
-            permission in {"users:write", "roles:write", "menus:write", "rules:write"}
-            and user.role != "admin"
-        ):
-            raise Problem(Error.FORBIDDEN, "Administrator required")
-        if not await session.scalar(permissions(user).where(Grant.permission == permission)):
-            raise Problem(Error.FORBIDDEN, "Permission denied")
+        await check_permission(user, session, permission)
 
     return params.Depends(check, scope="function")
 
@@ -102,9 +117,7 @@ class Puzzle(BaseModel):
 
 
 @router.get("/captcha")
-async def captcha(
-    request: Request, session: Session, graphic: bool = False
-) -> Result[Puzzle | None]:
+async def captcha(request: Request, session: Session) -> Result[Puzzle | None]:
     db: Database = request.app.state.db
     if not db.settings.captcha:
         return Result(data=None)
@@ -112,21 +125,43 @@ async def captcha(
     a, b = secrets.randbelow(50), secrets.randbelow(50)
     await session.execute(delete(Challenge).where(Challenge.expires <= func.now()))
     session.add(Challenge(key=key, answer=a + b, expires=datetime.now(UTC) + timedelta(minutes=2)))
-    question = f"{a} + {b} = ?"
-    if graphic:
-        glyphs = "".join(
-            f'<text x="{10 + i * 14}" y="{26 + secrets.randbelow(6)}" transform="rotate({secrets.randbelow(15) - 7} {10 + i * 14} 25)">{ch}</text>'
-            for i, ch in enumerate(question)
+    digits = (
+        "abcdef",
+        "bc",
+        "abdeg",
+        "abcdg",
+        "bcfg",
+        "acdfg",
+        "acdefg",
+        "abc",
+        "abcdefg",
+        "abcdfg",
+    )
+    paths = dict(
+        zip(
+            "abcdefg",
+            ("M1 0h10", "M11 0v10", "M11 10v10", "M1 20h10", "M1 10v10", "M1 0v10", "M1 10h10"),
+            strict=True,
         )
-        svg = f'<svg xmlns="http://www.w3.org/2000/svg" width="180" height="42" font-size="21" fill="#183262"><rect width="180" height="42" fill="#edf3ff"/>{glyphs}</svg>'
-        return Result(
-            data=Puzzle(
-                key=key,
-                question="计算图中算式",
-                image="data:image/svg+xml;base64," + b64encode(svg.encode()).decode(),
-            )
+    )
+    glyphs = []
+    for i, ch in enumerate(f"{a}+{b}"):
+        strokes = "M1 10h10M6 5v10" if ch == "+" else "".join(paths[k] for k in digits[int(ch)])
+        glyphs.append(
+            f'<path transform="translate({10 + i * 21} {7 + secrets.randbelow(5)}) rotate({secrets.randbelow(13) - 6})" d="{strokes}"/>'
         )
-    return Result(data=Puzzle(key=key, question=question))
+    svg = (
+        '<svg xmlns="http://www.w3.org/2000/svg" width="125" height="40" stroke="#183262" stroke-width="2.4" fill="none"><rect width="125" height="40" fill="#edf3ff"/>'
+        + "".join(glyphs)
+        + "</svg>"
+    )
+    return Result(
+        data=Puzzle(
+            key=key,
+            question="计算图中算式",
+            image="data:image/svg+xml;base64," + b64encode(svg.encode()).decode(),
+        )
+    )
 
 
 @router.get("/key")
@@ -139,6 +174,21 @@ async def public_key(request: Request) -> Result[str | None]:
 async def login(body: Credentials, request: Request, response: Response) -> Result[Token]:
     db: Database = request.app.state.db
     request.state.actor = body.username
+    ip = request.client.host if request.client else None
+    async with db.sessions() as session:
+        failed = await session.scalar(
+            select(func.count())
+            .select_from(Audit)
+            .where(
+                Audit.action == "POST /api/auth/login",
+                Audit.status.in_([400, 401]),
+                Audit.created > func.now() - timedelta(minutes=5),
+                Audit.ip == ip,
+                Audit.username == body.username,
+            )
+        )
+        if failed and failed >= db.settings.login_attempts:
+            raise Problem(Error.RATE_LIMIT, "Please retry later")
     if db.settings.captcha:
         async with db.sessions.begin() as session:
             answer = await session.scalar(
@@ -187,7 +237,15 @@ async def login(body: Credentials, request: Request, response: Response) -> Resu
                 LoginSession.user_id == user.id, LoginSession.expires_at <= func.now()
             )
         )
-        session.add(LoginSession(digest=digest(token), user_id=user.id, expires_at=expires))
+        session.add(
+            LoginSession(
+                ip=ip,
+                agent=request.headers.get("user-agent", "")[:256],
+                digest=digest(token),
+                user_id=user.id,
+                expires_at=expires,
+            )
+        )
     response.headers["Cache-Control"] = "no-store"
     return Result(data=Token(access_token=token, expires_at=expires))
 

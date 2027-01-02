@@ -2,10 +2,12 @@
 
 import argparse
 import asyncio
+import hashlib
 import json
 import re
 import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -14,6 +16,7 @@ from alembic.config import Config
 from alembic.script import ScriptDirectory
 from sqlalchemy import MetaData, Table
 
+from . import __version__
 from .core.database import Database, Settings
 
 root = Path(__file__).resolve().parents[1]
@@ -53,8 +56,12 @@ def project(target: Path, compare: bool, export: Path | None = None) -> None:
         for path in paths:
             if not path.is_file() or "__pycache__" in path.parts:
                 continue
+            if {"business", "extensions"} & set(path.relative_to(root).parts):
+                continue
             dest = target / path.relative_to(root)
             if compare:
+                if "versions" in path.parts and dest.exists():
+                    continue
                 if not dest.exists() or path.read_bytes() != dest.read_bytes():
                     print(path.relative_to(root))
                     if export:
@@ -64,6 +71,44 @@ def project(target: Path, compare: bool, export: Path | None = None) -> None:
             else:
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(path, dest)
+
+
+def merge_business(target: Path) -> None:
+    scripts = ScriptDirectory.from_config(Config(str(target / "alembic.ini")))
+    heads = sorted(scripts.get_heads())
+    if len(heads) < 2:
+        return
+    if len(heads) != 2 or "0300" not in heads:
+        raise SystemExit(f"Review unrelated migration heads: {heads}")
+    other = next(h for h in heads if h != "0300")
+    if not any(r.revision in {"0202", "0203"} for r in scripts.iterate_revisions(other, "base")):
+        raise SystemExit("Unknown migration branch")
+    revision = uuid4().hex[:12]
+    path = target / "migrations" / "versions" / f"{revision}_merge_framework.py"
+    with path.open("x") as out:
+        out.write(f"""revision = "{revision}"
+down_revision = {tuple(heads)!r}
+
+
+def upgrade() -> None:
+    pass
+
+
+def downgrade() -> None:
+    pass
+""")
+    print(path)
+
+
+def release(target: Path) -> None:
+    target.mkdir(parents=True, exist_ok=False)
+    with tempfile.TemporaryDirectory() as directory:
+        project(Path(directory), False)
+        archive = Path(
+            shutil.make_archive(str(target / f"i-boot-py-{__version__}"), "zip", directory)
+        )
+    digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+    (target / "SHA256SUMS").write_text(f"{digest}  {archive.name}\n")
 
 
 async def generate(args: argparse.Namespace, root: Path, db: Database) -> None:
@@ -131,6 +176,11 @@ def write_descriptor(table: Table, args: argparse.Namespace, root: Path, dest: P
             or detail.c[foreign].type.python_type is not int
         ):
             raise SystemExit("Expected integer foreign key")
+        if not detail.c[foreign].references(table.c.id):
+            if detail.c[foreign].foreign_keys or not getattr(args, "logical_detail", False):
+                raise SystemExit(
+                    f"Expected foreign key to {table.name}.id; use --logical-detail only for unconstrained keys"
+                )
         detail_fields = describe(detail, foreign)
     options = list(args.field)
     if getattr(args, "ai", None):
@@ -193,6 +243,7 @@ def write_descriptor(table: Table, args: argparse.Namespace, root: Path, dest: P
         "fields": fields,
         "detail": args.detail,
         "detail_fields": detail_fields,
+        "logical_detail": bool(args.detail and not detail.c[foreign].foreign_keys),
     }
     content = json.dumps(spec, indent=2, ensure_ascii=False) + "\n"
     if args.design:
@@ -241,27 +292,49 @@ def main() -> None:
     commands = cli.add_subparsers(required=True, dest="command")
     for command in ("init", "upgrade"):
         parser = commands.add_parser(command)
-        parser.add_argument("target", type=Path)
+        parser.add_argument("target", type=Path, nargs="?" if command == "init" else None)
         if command == "init":
+            parser.add_argument("--modules", nargs="+", default=[])
             parser.add_argument("--type", choices=["admin", "api"], default="admin")
             parser.add_argument("--no-admin-web", action="store_true")
             parser.add_argument("--no-example", action="store_true")
             parser.add_argument("--redis", action="store_true")
         if command == "upgrade":
             parser.add_argument("--export", type=Path)
+    commands.add_parser("merge").add_argument("target", type=Path)
+    commands.add_parser("release").add_argument("target", type=Path)
     crud = commands.add_parser("crud")
     crud.add_argument("table")
     crud.add_argument("--title", required=True)
     crud.add_argument("--field", action="append", default=[])
     crud.add_argument("--detail")
+    crud.add_argument("--logical-detail", action="store_true")
     crud.add_argument("--ai")
     crud.add_argument("--design", nargs="?", const="-")
     args = cli.parse_args()
+    if args.command == "release":
+        release(args.target)
+        return
+    if args.command == "merge":
+        merge_business(args.target)
+        return
     if args.command == "crud":
         asyncio.run(run_generator(args))
     else:
+        if args.target is None:
+            args.target = Path(input("Project directory: ").strip())
+            args.type = "api" if input("Profile [admin/api]: ").strip() == "api" else "admin"
+            args.redis = input("Enable Redis [y/N]: ").strip().lower() == "y"
         project(args.target, args.command == "upgrade", getattr(args, "export", None))
         if args.command == "init":
+            for name in args.modules:
+                if not re.fullmatch("[a-z][a-z0-9_]*", name):
+                    raise SystemExit("Invalid module name")
+                module = args.target / "iboot" / "extensions" / name
+                module.mkdir(parents=True)
+                (module / "__init__.py").write_text(
+                    f'from fastapi import APIRouter\n\nrouter = APIRouter(prefix="/{name}")\n'
+                )
             config = args.target / ".env.example"
             sample = config.read_text()
             for name, enabled in {
@@ -276,6 +349,17 @@ def main() -> None:
                     flags=re.MULTILINE,
                 )
             if args.redis:
+                compose = args.target / "compose.yaml"
+                compose.write_text(
+                    compose.read_text().replace(
+                        "\nvolumes:",
+                        """
+  redis:
+    image: redis:7-alpine
+    ports: ["127.0.0.1:6379:6379"]
+volumes:""",
+                    )
+                )
                 sample = sample.replace(
                     "# IBOOT_REDIS_URL=redis://127.0.0.1:6379/0",
                     "IBOOT_REDIS_URL=redis://127.0.0.1:6379/0",

@@ -96,3 +96,64 @@ async def test_membership_and_suspension(admin: AsyncClient) -> None:
     assert (await admin.put(path, json=profile)).is_success
     assert (await admin.get("/api/auth/me", headers=headers)).status_code == 401
     assert (await admin.post("/api/auth/login", json=login)).is_success
+
+
+async def test_action_permissions_and_menus(admin: AsyncClient) -> None:
+    role = {
+        "name": "operator",
+        "permissions": ["files:read", "files:write", "jobs:read", "jobs:run"],
+    }
+    assert (await admin.post("/api/roles", json=role)).is_success
+    credentials = {"username": "operator", "password": PASSWORD}
+    assert (await admin.post("/api/users", json={**credentials, "role": "operator"})).is_success
+    for code in ("users", "jobs", "files"):
+        assert (
+            await admin.post(
+                "/api/catalog/menus", json={"code": code, "name": code, "enabled": code != "files"}
+            )
+        ).is_success
+    login = await admin.post("/api/auth/login", json=credentials)
+    headers = {"Authorization": "Bearer " + login.json()["data"]["access_token"]}
+    console = (await admin.get("/api/console", headers=headers)).json()["data"]
+    assert [m["code"] for m in console["menus"]] == ["jobs"]
+    assert "files" not in console["pages"]
+    assert (await admin.post("/api/jobs/heartbeat/run", headers=headers)).is_success
+    assert (
+        await admin.put(
+            "/api/jobs/heartbeat",
+            headers=headers,
+            json={"cron": "* * * * *", "description": "new", "enabled": True},
+        )
+    ).status_code == 403
+    assert (await admin.delete("/api/files/1", headers=headers)).status_code == 403
+
+
+async def test_failed_login_limit_and_log(app: FastAPI, admin: AsyncClient) -> None:
+    app.state.db.settings.login_attempts = 1
+    body = {"username": "test_admin", "password": "invalid"}
+    assert (await admin.post("/api/auth/login", json=body)).status_code == 401
+    assert (await admin.post("/api/auth/login", json=body)).status_code == 429
+    data = (await admin.get("/api/login?status=401&username=test_admin")).json()["data"]
+    assert data["size"] == 1 and data["list"][0]["ip"] and data["list"][0]["reason"]
+
+
+async def test_password_reset_and_status(admin: AsyncClient, app: FastAPI) -> None:
+    body = {"username": "member", "password": PASSWORD, "role": "viewer"}
+    key = (await admin.post("/api/users", json=body)).json()["data"]["id"]
+    path = f"/api/users/{key}"
+    token = (await admin.post("/api/auth/login", json=body)).json()["data"]["access_token"]
+    app.state.regions = {"127.0.0.0/8": "local", "127.0.0.1/32": "localhost"}
+    assert (await admin.get("/api/sessions")).json()["data"][0]["location"] == "localhost"
+    assert (
+        await admin.put(path + "/password", json={"password": "new-member-password"})
+    ).is_success
+    assert (
+        await admin.get("/api/auth/me", headers={"Authorization": "Bearer " + token})
+    ).status_code == 401
+    assert (await admin.post("/api/auth/login", json=body)).status_code == 401
+    body["password"] = "new-member-password"
+    assert (await admin.post("/api/auth/login", json=body)).is_success
+    assert (await admin.put(path + "/status", json={"enabled": False})).is_success
+    assert (await admin.post("/api/auth/login", json=body)).status_code == 401
+    assert (await admin.put(path + "/status", json={"enabled": True})).is_success
+    assert (await admin.post("/api/auth/login", json=body)).is_success

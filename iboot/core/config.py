@@ -16,8 +16,13 @@ class Settings(BaseSettings):
     connect_timeout: float = Field(5, gt=0)
     command_timeout: float = Field(30, gt=0)
     redis_url: SecretStr | None = None
+    job_timezone: str = "UTC"
+    analysis_concurrency: int = Field(2, ge=1)
+    analysis_timeout: int = Field(10, ge=1)
+    login_attempts: int = Field(8, ge=1)
     scheduler: bool = False
     rules: bool = False
+    ip_regions: Path | None = None
     login_key: Path | None = None
     captcha: bool = False
     upload: bool = False
@@ -41,5 +46,5 @@ def hidden_permissions(settings: Settings) -> set[str]:
         f"{name}:{action}"
         for name, enabled in features.items()
         if not enabled
-        for action in ("read", "write")
+        for action in ("read", "write", "delete")
     }

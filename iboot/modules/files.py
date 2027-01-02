@@ -4,8 +4,8 @@ from urllib.parse import quote
 
 from fastapi import APIRouter, Response, UploadFile
 from pydantic import BaseModel, Field
-from sqlalchemy import func, select
-from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy import LargeBinary, func, literal, select
+from sqlalchemy.dialects.postgresql import aggregate_order_by, insert
 
 from iboot.core.database import Session
 from iboot.core.errors import Error
@@ -62,7 +62,7 @@ async def download(key: int, session: Session) -> Response:
     )
 
 
-@router.delete("/{key}", dependencies=[require("files:write")])
+@router.delete("/{key}", dependencies=[require("files:delete")])
 async def remove(key: int, session: Session) -> Result[None]:
     row = await session.get(Upload, key)
     if row:
@@ -129,14 +129,28 @@ async def put_part(
 @router.post("/parts/{key}/complete", dependencies=[require("files:write")])
 async def complete(key: str, user: Current, session: Session) -> Result[FileView]:
     pending_file = await pending(key, user, session)
-    parts = await session.scalars(
-        select(UploadPart.content).where(UploadPart.key == key).order_by(UploadPart.number)
+    content = func.string_agg(
+        UploadPart.content, aggregate_order_by(literal(b"", type_=LargeBinary), UploadPart.number)
     )
-    content = b"".join(parts)
-    if len(content) != pending_file.size:
+    source = (
+        select(
+            literal(pending_file.name), literal(pending_file.size), content, literal(user.username)
+        )
+        .where(UploadPart.key == key)
+        .having(func.sum(func.octet_length(UploadPart.content)) == pending_file.size)
+    )
+    row = (
+        (
+            await session.execute(
+                insert(Upload)
+                .from_select(["name", "size", "content", "owner"], source)
+                .returning(Upload.id, Upload.name, Upload.size, Upload.owner)
+            )
+        )
+        .mappings()
+        .one_or_none()
+    )
+    if row is None:
         raise Problem(Error.WRITE_CONFLICT, "Missing parts")
-    row = Upload(name=pending_file.name, size=len(content), content=content, owner=user.username)
-    session.add(row)
     await session.delete(pending_file)
-    await session.flush()
-    return Result(data=FileView.model_validate(row, from_attributes=True))
+    return Result(data=FileView.model_validate(row))

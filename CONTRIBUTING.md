@@ -10,7 +10,7 @@ IBOOT_DATABASE_URL="$IBOOT_TEST_DATABASE_URL" uv run alembic check
 uv run ruff check .
 uv run ruff format --check .
 uv run mypy iboot tests
-node --check iboot/static/app.js
+for script in iboot/static/*.js; do node --input-type=module --check < "$script" || exit 1; done
 uv run pytest --cov=iboot --cov-fail-under=80
 ```
 

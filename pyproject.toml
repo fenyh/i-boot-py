@@ -1,6 +1,6 @@
 [project]
 name = "i-boot-py"
-version = "0.2.0"
+version = "0.3.0"
 description = "Async FastAPI starter with PostgreSQL, scoped permissions and typed responses"
 requires-python = ">=3.13,<3.15"
 license = "Apache-2.0"

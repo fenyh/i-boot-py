@@ -1,13 +1,12 @@
 """Only tables declared by the local generator can become HTTP resources."""
 
 import asyncio
-import json
 import secrets
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal, Self
 
 from fastapi import APIRouter, Request
-from pydantic import TypeAdapter, ValidationError
+from pydantic import BaseModel, Field, TypeAdapter, ValidationError, model_validator
 from sqlalchemy import BigInteger, MetaData, String, Table, delete, func, insert, select, update
 from sqlalchemy.exc import DataError, IntegrityError
 
@@ -23,33 +22,63 @@ router = APIRouter(prefix="/business", tags=["Generated"])
 folder = Path(__file__).parent.parent / "business"
 
 
-class Resource:
-    def __init__(self, spec: dict[str, Any], metadata: MetaData):
-        self.spec = spec
-        self.table = metadata.tables[spec["id"]]
-        self.tree = next((n for n, f in spec["fields"].items() if f.get("widget") == "tree"), None)
-        self.detail_fields: dict[str, Any] = {}
-        self.detail: Table | None = None
-        if spec["detail"]:
-            child, self.foreign = spec["detail"].split(".")
-            self.detail = metadata.tables[child]
-            self.detail_fields = spec.get("detail_fields", {})
-            if "detail_fields" not in spec:
-                from iboot.generate import describe
+class ColumnSpec(BaseModel, extra="forbid"):
+    title: str
+    type: Literal["text", "number", "boolean", "date", "datetime-local"]
+    nullable: bool
+    widget: str | None = Field(
+        None, pattern=r"^(tree|range|image|attachment|dict:[\w.-]+|lookup:biz_\w+\.\w+)$"
+    )
 
-                self.detail_fields = describe(self.detail, self.foreign)
+
+class Descriptor(BaseModel, extra="forbid"):
+    id: str = Field(pattern="^biz_[a-z][a-z0-9_]{0,40}$")
+    title: str
+    fields: dict[str, ColumnSpec]
+    detail: str | None = Field(None, pattern=r"^biz_[a-z0-9_]+\.[a-z][a-z0-9_]*$")
+    detail_fields: dict[str, ColumnSpec] = Field(default_factory=dict)
+    logical_detail: bool = False
+
+    @model_validator(mode="after")
+    def relations(self) -> Self:
+        if self.detail and "detail_fields" not in self.model_fields_set:
+            raise ValueError(
+                "Regenerate with crud --design and review detail_fields before upgrading"
+            )
+        if self.detail and self.detail.split(".")[0] == self.id:
+            raise ValueError("Detail must be a different table")
+        return self
+
+
+class Resource:
+    def __init__(self, spec: Descriptor, metadata: MetaData):
+        self.spec = spec
+        self.table = metadata.tables[spec.id]
+        self.tree = next((n for n, f in spec.fields.items() if f.widget == "tree"), None)
+        self.detail_fields = spec.detail_fields
+        self.detail: Table | None = None
+        if spec.detail:
+            child, self.foreign = spec.detail.split(".")
+            self.detail = metadata.tables[child]
+            relation = self.detail.c[self.foreign]
+            if (relation.foreign_keys or not spec.logical_detail) and not relation.references(
+                self.table.c.id
+            ):
+                raise ValueError(f"{spec.detail} must reference {self.table.name}.id")
+            if self.foreign in self.detail_fields or "id" in self.detail_fields:
+                raise ValueError("Detail keys cannot be editable")
         self.lookups = {}
-        for name, field in spec["fields"].items():
-            widget = field.get("widget", "")
+        for name, field in spec.fields.items():
+            widget = field.widget or ""
             if widget.startswith("lookup:"):
                 target, column = widget[7:].split(".")
                 self.lookups[name] = (metadata.tables[target], column)
 
     async def describe(self, session: Session) -> dict[str, Any]:
         fields = {}
-        for name, field in self.spec["fields"].items():
-            descriptor = field.copy()
-            widget = field.get("widget", "")
+        for name, field in self.spec.fields.items():
+            descriptor = field.model_dump(exclude_none=True)
+            widget = field.widget or ""
             if widget.startswith("dict:"):
                 parent = select(Catalog.id).where(
                     Catalog.kind == "dictionaries", Catalog.code == widget[5:], Catalog.enabled
@@ -67,11 +96,11 @@ class Resource:
             fields[name] = descriptor
         if self.detail is not None:
             fields["details"] = {"title": "明细", "type": "details", "columns": self.detail_fields}
-        return {**self.spec, "fields": fields}
+        return {**self.spec.model_dump(exclude_none=True), "fields": fields}
 
 
-def read_specs(folder: Path) -> list[dict[str, Any]]:
-    return [json.loads(p.read_text()) for p in sorted(folder.glob("*.json"))]
+def read_specs(folder: Path) -> list[Descriptor]:
+    return [Descriptor.model_validate_json(p.read_bytes()) for p in sorted(folder.glob("*.json"))]
 
 
 async def load(db: Database, directory: Path | None = None) -> dict[str, Resource]:
@@ -80,17 +109,17 @@ async def load(db: Database, directory: Path | None = None) -> dict[str, Resourc
         return {}
     tables = set()
     for spec in specs:
-        tables.add(spec["id"])
-        if spec["detail"]:
-            tables.add(spec["detail"].split(".")[0])
-        for field in spec["fields"].values():
-            if field.get("widget", "").startswith("lookup:"):
-                tables.add(field["widget"][7:].split(".")[0])
+        tables.add(spec.id)
+        if spec.detail:
+            tables.add(spec.detail.split(".")[0])
+        for field in spec.fields.values():
+            if field.widget and field.widget.startswith("lookup:"):
+                tables.add(field.widget[7:].split(".")[0])
     metadata = MetaData()
     async with db.sessions() as session:
         conn = await session.connection()
         await conn.run_sync(lambda c: metadata.reflect(c, only=sorted(tables)))
-    return {spec["id"]: Resource(spec, metadata) for spec in specs}
+    return {spec.id: Resource(spec, metadata) for spec in specs}
 
 
 async def resolve(
@@ -135,21 +164,20 @@ async def search(
 ) -> Result[Page[dict[str, Any]]]:
     resource = await resolve(request, session, user, name, "read")
     table = resource.table
-    columns = [table.c[key] for key in resource.spec["fields"]]
+    columns = [table.c[key] for key in resource.spec.fields]
     query = select(table.c.id, *columns)
     keyword = next(
         (
             c
             for c in columns
-            if isinstance(c.type, String)
-            and not resource.spec["fields"].get(c.name, {}).get("widget")
+            if isinstance(c.type, String) and not resource.spec.fields[c.name].widget
         ),
         None,
     )
     if params.name and keyword is not None:
         query = query.where(keyword.icontains(params.name, autoescape=True))
-    for key, field in resource.spec["fields"].items():
-        widget = field.get("widget", "")
+    for key, field in resource.spec.fields.items():
+        widget = field.widget or ""
         for suffix in ("Start", "End") if widget == "range" else ("",):
             value = request.query_params.get(key + suffix)
             if not value or not widget.startswith(("range", "dict:", "lookup:")):
@@ -236,7 +264,7 @@ async def persist(
     resource: Resource, key: int | None, body: dict[str, Any], session: Session
 ) -> Result[str]:
     table = resource.table
-    allowed = set(resource.spec["fields"])
+    allowed = set(resource.spec.fields)
     if resource.detail is not None:
         allowed.add("details")
     if set(body) - allowed:
@@ -251,9 +279,12 @@ async def persist(
             if parent in seen:
                 raise Problem(Error.CYCLE, "Hierarchy cycle")
             seen.add(parent)
-            parent = await session.scalar(
-                select(table.c[resource.tree]).where(table.c.id == parent)
-            )
+            ancestor = (
+                await session.execute(select(table.c[resource.tree]).where(table.c.id == parent))
+            ).one_or_none()
+            if ancestor is None:
+                raise Problem(Error.INVALID_PARENT, "Unknown parent")
+            parent = ancestor[0]
     try:
         if key is None:
             key = (

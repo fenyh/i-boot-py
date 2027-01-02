@@ -1,10 +1,11 @@
-const $ = (selector) => document.querySelector(selector)
-const el = (tag, text = '', cls = '') => {
-  const item = document.createElement(tag)
-  item.textContent = text
-  item.className = cls
-  return item
-}
+import { renderTable } from './table.js'
+import { $, el } from './dom.js'
+import { api, invalidate } from './api.js'
+import { encryptPassword } from './auth.js'
+import { sendFile } from './upload.js'
+import { hierarchy, detailEditor, permissionTree } from './form.js'
+import { renderAnswer } from './assistant.js'
+
 const questions = []
 let timer,
   current,
@@ -25,53 +26,11 @@ const guard =
     try {
       await fn(...args)
     } catch (e) {
-      notify(e.message)
+      if (e.name !== 'AbortError') notify(e.message)
     }
   }
-async function api(path, method = 'GET', data) {
-  const headers = {}
-  if (sessionStorage.token) headers.Authorization = 'Bearer ' + sessionStorage.token
-  const multipart = data instanceof FormData
-  if (data && !multipart) headers['Content-Type'] = 'application/json'
-  const res = await fetch('/api/' + path, {
-    method,
-    headers,
-    body: multipart ? data : JSON.stringify(data),
-  })
-  if (res.ok && res.headers.has('content-disposition')) return res.blob()
-  const result = await res.json()
-  if (!res.ok) {
-    if (res.status === 401 && path !== 'auth/login') await signOut()
-    const issue = result.data?.[0]
-    throw new Error(
-      issue?.field ? issue.field + ' · ' + issue.reason : result.msg + ' (' + result.code + ')',
-    )
-  }
-  return result.data
-}
-async function encryptPassword(publicKey, password) {
-  const rsa = await crypto.subtle.importKey(
-    'spki',
-    Uint8Array.from(atob(publicKey), (c) => c.charCodeAt(0)),
-    { name: 'RSA-OAEP', hash: 'SHA-256' },
-    false,
-    ['wrapKey'],
-  )
-  const aes = await crypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, true, ['encrypt'])
-  const iv = crypto.getRandomValues(new Uint8Array(12))
-  const wrapped = await crypto.subtle.wrapKey('raw', aes, rsa, 'RSA-OAEP')
-  const ciphertext = await crypto.subtle.encrypt(
-    { name: 'AES-GCM', iv },
-    aes,
-    new TextEncoder().encode(password),
-  )
-  return [wrapped, iv, ciphertext]
-    .map((v) => btoa(String.fromCharCode(...new Uint8Array(v))))
-    .join('.')
-}
-
 async function challenge() {
-  puzzle = await api('auth/captcha?graphic=true')
+  puzzle = await api('auth/captcha')
   $('#puzzle').hidden = !puzzle
   $('#puzzle span').textContent = puzzle?.question || ''
   if (puzzle?.image) {
@@ -84,7 +43,15 @@ async function challenge() {
   }
   $('#puzzle input').value = ''
 }
+window.addEventListener('expired', guard(signOut))
 async function signOut() {
+  invalidate()
+  serial++
+  current = null
+  pages = []
+  profile = null
+  $('nav').replaceChildren()
+  $('#account').textContent = ''
   clearAssistant()
   sessionStorage.removeItem('token')
   $('dialog').close()
@@ -124,6 +91,7 @@ $('article').addEventListener('click', (e) => {
 })
 const labels = {
   id: '编号',
+  duration_ms: '耗时(ms)', trigger: '触发方式', finished: '结束时间', agent: '客户端', reason: '失败原因', ip: 'IP',
   sku: 'SKU',
   name: '名称',
   price: '价格',
@@ -167,17 +135,19 @@ const can = (name, action = 'read') => profile.permissions.includes(name + ':' +
 async function start() {
   profile = await api('auth/me')
   const options = await api('console')
+  profile.grantable = options.grantable
+  profile.menus = options.menus
+  profile.permissions = profile.permissions.filter(p => !options.actions.includes(p))
   $('#account').textContent = profile.username + ' · ' + profile.role
   pages = []
   const add = (id, title, fields = '', extra = {}) => {
     const permission = extra.permission || id
     const menu = options.menus.find((m) => m.code === id)
-    if (menu && !menu.enabled && id !== 'menus') return
+    if (!options.pages.includes(id)) return
     if (menu) title = menu.name
     if (can(permission))
       pages.push({
         id,
-        rank: menu ? options.menus.indexOf(menu) : Infinity,
         title,
         fields: fields.split(' ').filter(Boolean),
         write: can(permission, 'write'),
@@ -216,9 +186,9 @@ async function start() {
   if (options.upload) add('files', '文件管理', 'file', { upload: true })
   if (options.assistant) add('assistant', 'AI 助手', 'question key', { write: true, flat: true })
   const ops = pages.length
-  add('sessions', '在线会话', '', { flat: true })
+  add('sessions', '在线会话', '', { flat: true, write: can('sessions', 'revoke') })
   add('audit', '操作日志')
-  add('login', '登录日志', '', { permission: 'audit', path: 'audit', filter: '/auth/login' })
+  add('login', '登录日志')
   add('jobs', '定时任务', 'cron description parameter enabled', { flat: true, noCreate: true })
   add('runs', '执行记录', '', { path: 'jobs/runs', permission: 'jobs', write: false })
   if (options.rules)
@@ -226,16 +196,35 @@ async function start() {
       flat: true,
       upsert: true,
     })
-  const byRank = (a, b) => a.rank - b.rank
-  pages = pages.slice(0, ops).sort(byRank).concat(pages.slice(ops).sort(byRank))
-  $('nav').replaceChildren()
-  for (const [index, item] of pages.entries()) {
-    if (index === 0 || index === ops)
-      $('nav').append(el('h3', index === ops ? '运行管理' : '业务与系统'))
+  const nav = $('nav')
+  nav.replaceChildren()
+  const appendLink = (item, parent) => {
     const link = el('a', item.title)
     link.href = '#' + item.id
     link.onclick = () => $('aside').classList.remove('open')
-    $('nav').append(link)
+    parent.append(link)
+  }
+  const groups = new Map([[null, nav]])
+  const linked = new Set()
+  for (const [menu] of hierarchy(options.menus, 'parent_id')) {
+    const parent = groups.get(menu.parent_id) || nav
+    const item = pages.find(p => p.id === menu.code)
+    if (item) {
+      appendLink(item, parent)
+      linked.add(item)
+    }
+    if (options.menus.some(m => m.parent_id === menu.id)) {
+      const group = el('details')
+      group.open = true
+      group.append(el('summary', menu.name))
+      parent.append(group)
+      groups.set(menu.id, group)
+    }
+  }
+  for (const [title, items] of [['业务与系统', pages.slice(0, ops)], ['运行管理', pages.slice(ops)]]) {
+    const unlinked = items.filter(item => !linked.has(item))
+    if (unlinked.length) nav.append(el('h3', title))
+    for (const item of unlinked) appendLink(item, nav)
   }
   $('#login').hidden = true
   $('main').hidden = false
@@ -243,6 +232,8 @@ async function start() {
 }
 async function navigate() {
   if ($('main').hidden) return
+  serial++
+  generation++
   $('#clearAssistant')?.remove()
   current = pages.find((x) => x.id === location.hash.slice(1)) || pages[0]
   page = 1
@@ -255,11 +246,20 @@ async function navigate() {
   for (const link of document.querySelectorAll('nav a'))
     link.classList.toggle('active', link.hash === '#' + current.id)
   $('.title h1').textContent = current.title
-  $('#add').hidden = !current.write || !current.fields.length || !!current.noCreate
+  $('#add').hidden = (current.id === 'users' && !can('users','create')) || !current.write || !current.fields.length || !!current.noCreate
   $('#add').textContent = current.id === 'assistant' ? '提问' : current.upload ? '上传' : '＋ 新增'
   $('#search').hidden = !!(current.filter || current.flat)
   $('#search .filters')?.remove()
   const filters = el('span', '', 'filters')
+  if (['login', 'audit'].includes(current.id)) {
+    for (const [name, label] of [['ip','IP'], ['status','HTTP 状态'], ['username','用户名']]) {
+      const input = el('input')
+      input.placeholder = label
+      input.name = name
+      if (name === 'status') input.type = 'number'
+      filters.append(input)
+    }
+  }
   for (const [name, field] of Object.entries(current.spec?.fields || {})) {
     if (field.widget === 'range') {
       for (const suffix of ['Start', 'End']) {
@@ -297,76 +297,12 @@ $('#search').onsubmit = guard(async (e) => {
   page = 1
   await load()
 })
-function hierarchy(rows, parent, exclude) {
-  const ids = new Set(rows.map((r) => r.id))
-  const children = new Map()
-  for (const row of rows) {
-    const key = ids.has(row[parent]) ? row[parent] : null
-    if (!children.has(key)) children.set(key, [])
-    children.get(key).push(row)
-  }
-  const ordered = []
-  function walk(id, depth) {
-    for (const row of children.get(id) || []) {
-      if (row.id === exclude) continue
-      ordered.push([row, depth])
-      walk(row.id, depth + 1)
-    }
-  }
-  walk(null, 0)
-  return ordered
-}
-
-function detailEditor(container, columns, rows) {
-  const box = el('fieldset')
-  box.append(el('legend', '明细'))
-  const lines = el('div')
-  const add = el('button', '添加明细')
-  add.type = 'button'
-  function append(row) {
-    const line = el('section', '', 'line')
-    if (row.id != null) line.dataset.id = row.id
-    for (const [name, column] of Object.entries(columns)) {
-      const label = el('label', column.title)
-      const input = el(column.type === 'boolean' ? 'select' : 'input')
-      if (column.type === 'boolean') {
-        if (column.nullable) input.add(new Option('无', ''))
-        input.add(new Option('是', 'true'))
-        input.add(new Option('否', 'false'))
-      } else {
-        input.type = column.type
-        input.step = 'any'
-      }
-      input.dataset.column = name
-      input.required = !column.nullable
-      input.value = row[name] ?? input.value
-      label.append(input)
-      line.append(label)
-    }
-    const remove = el('button', '移除')
-    remove.type = 'button'
-    remove.onclick = () => line.remove()
-    line.append(remove)
-    lines.append(line)
-  }
-  for (const row of rows) append(row)
-  add.onclick = () => append({})
-  box.append(lines, add)
-  container.append(box)
-  return () =>
-    Array.from(lines.children, (line) => {
-      const item = line.dataset.id ? { id: line.dataset.id } : {}
-      for (const field of line.querySelectorAll('[data-column]')) {
-        item[field.dataset.column] = field.value === '' ? null : field.value
-      }
-      return item
-    })
-}
-
 let assistantKey = '',
   lastAnswer,
   assistantPage = 1
+let generation = 0
 function clearAssistant() {
+  generation++
   assistantKey = ''
   questions.length = 0
   lastAnswer = null
@@ -375,33 +311,7 @@ function clearAssistant() {
   $('#editor div').replaceChildren()
 }
 function showAnswer() {
-  if (!lastAnswer) return render([])
-  const { rows, plan, total, text, citations } = lastAnswer
-  const grid = $('#grid')
-  if (citations) {
-    grid.replaceChildren(el('p', text))
-    for (const cite of citations) {
-      const link = el('a', cite.title)
-      link.href = cite.url
-      link.target = '_blank'
-      link.rel = 'noopener noreferrer'
-      grid.append(link, el('br'))
-    }
-    $('.panel footer').hidden = true
-  } else {
-    render(rows)
-    const details = el('details')
-    details.append(
-      el('summary', '查看查询条件与统计口径'),
-      el('pre', JSON.stringify(plan, null, 2)),
-    )
-    grid.prepend(details)
-    $('.panel footer').hidden = false
-    $('.panel footer span').textContent = '共 ' + total + ' 条 · 第 ' + assistantPage + ' 页'
-    $('#prev').disabled = assistantPage === 1
-    $('#next').disabled = assistantPage * 10 >= total
-  }
-  grid.prepend(el('h3', lastAnswer.question))
+  renderAnswer(lastAnswer, assistantPage, render)
 }
 
 async function turnPage(delta) {
@@ -409,9 +319,10 @@ async function turnPage(delta) {
     page += delta
     return load()
   }
+  const previous = lastAnswer
   const next = assistantPage + delta
   const data = await api('assistant/query?page=' + next, 'POST', lastAnswer.plan)
-  if (current.id !== 'assistant' || !lastAnswer) return
+  if (current?.id !== 'assistant' || previous !== lastAnswer) return
   lastAnswer = { ...data, question: lastAnswer.question }
   assistantPage = next
   showAnswer()
@@ -429,6 +340,7 @@ async function load() {
     name: current.filter || $('#search input').value,
   })
   for (const [k, v] of new FormData($('#search'))) if (v) query.set(k, v)
+  if (current.id === "audit") query.set("operations", "true")
   const data = await api(current.path + (current.flat ? '' : '?' + query))
   if (serial !== n) return
   render(Array.isArray(data) ? data : data.list)
@@ -441,145 +353,81 @@ async function load() {
   }
 }
 function render(rows) {
-  if (!rows.length)
-    return $('#grid').replaceChildren(
-      el(
-        'div',
-        current.id === 'assistant' ? '点击提问，按已授权的字段统计数据' : '暂无记录',
-        'empty',
-      ),
+  renderTable(rows, current, labels, guard, rowActions)
+}
+
+function rowActions(row, action) {
+  const id = row.id ?? row.name
+  const path = current.path + '/' + encodeURIComponent(id)
+  if (current.upload)
+    action('下载', async () => {
+      const link = el('a')
+      link.href = URL.createObjectURL(await api(path))
+      link.download = row.name
+      link.click()
+      setTimeout(() => URL.revokeObjectURL(link.href), 10000)
+    })
+  if (current.id === 'jobs' && can('jobs','run'))
+    action('执行一次', async () => notify((await api(path + '/run', 'POST')).result))
+  if (current.id === 'jobs' && can('jobs','status'))
+    action(row.enabled ? '停用' : '启用', async () => {
+      await api(path, 'PUT', {...row, enabled: !row.enabled})
+      await load()
+    })
+  if (current.id === 'jobs' && can('jobs','configure'))
+    action('配置', () => edit(row))
+  if (current.id === 'jobs')
+    action('预览', async () =>
+      notify((await api('jobs/preview?cron=' + encodeURIComponent(row.cron))).join(' · ')),
     )
-  const table = el('table'),
-    head = table.createTHead().insertRow(),
-    body = table.createTBody()
-  const fields = Object.keys(rows[0])
-  for (const f of fields) head.append(el('th', current.spec?.fields[f]?.title || labels[f] || f))
-  head.append(el('th', '操作'))
-  const parent = fields.find((k) => current.spec?.fields[k]?.widget === 'tree')
-  const ordered = parent ? hierarchy(rows, parent) : rows.map((row) => [row, 0])
-  for (const [row, depth] of ordered) {
-    const tr = body.insertRow()
-    for (const f of fields) {
-      const v = row[f],
-        cell = tr.insertCell()
-      cell.textContent =
-        v === true
-          ? '是'
-          : v === false
-            ? '否'
-            : typeof v === 'object' && v
-              ? JSON.stringify(v)
-              : (v ?? '—')
-      if (current.id === 'users' && f === 'suspended_until' && v)
-        cell.textContent = new Date(v).toLocaleString()
-      const spec = current.spec?.fields[f]
-      if (spec?.options)
-        cell.textContent =
-          spec.options.find(([key]) => String(key) === String(v))?.[1] ?? cell.textContent
-      if (['image', 'attachment'].includes(spec?.widget) && /^files\/\d+$/.test(v)) {
-        const show = el('button', spec.widget === 'image' ? '预览' : '下载')
-        show.onclick = guard(async () => {
-          const blob = await api(v)
-          const url = URL.createObjectURL(blob)
-          if (spec.widget === 'image') {
-            const img = el('img')
-            img.src = url
-            img.style.maxWidth = '180px'
-            cell.replaceChildren(img)
-          } else {
-            const link = el('a')
-            link.href = url
-            link.download = 'attachment'
-            link.click()
-          }
-          setTimeout(() => URL.revokeObjectURL(url), 30000)
-        })
-        cell.replaceChildren(show)
-      }
-      if (parent && f === fields[0]) {
-        cell.style.paddingLeft = 14 + depth * 22 + 'px'
-        if (depth) cell.prepend('↳ ')
-      }
-      if (f === 'details' && current.spec?.detail) cell.textContent = v.length + ' 条明细'
-      cell.title = cell.textContent
-    }
-    const tools = tr.insertCell()
-    const action = (title, fn, cls = '') => {
-      const btn = el('button', title, cls)
-      btn.onclick = guard(fn)
-      tools.append(btn)
-    }
-    const id = row.id ?? row.name
-    const path = current.path + '/' + encodeURIComponent(id)
-    if (current.upload)
-      action('下载', async () => {
-        const link = el('a')
-        link.href = URL.createObjectURL(await api(path))
-        link.download = row.name
-        link.click()
-        setTimeout(() => URL.revokeObjectURL(link.href), 10000)
-      })
-    if (current.id === 'jobs')
-      action('预览', async () =>
-        notify((await api('jobs/preview?cron=' + encodeURIComponent(row.cron))).join(' · ')),
-      )
-    if (
-      !current.write ||
-      current.id === 'assistant' ||
-      (current.id === 'roles' && row.name === 'admin')
-    )
-      continue
-    if (current.id === 'sessions' && can('users', 'write') && row.username !== profile.username) {
-      action('限时停用', async () => {
-        const minutes = prompt('停用时长（分钟）', '60')
-        if (minutes === null) return
-        if (!Number.isInteger(+minutes) || +minutes <= 0) throw new Error('请输入正整数')
-        const until = new Date(Date.now() + Number(minutes) * 60000).toISOString()
-        await api('users/' + row.user_id + '/suspension', 'PUT', { until })
-        await load()
-      })
-    }
-    if (current.id === 'users' && row.suspended_until)
-      action('解除停用', async () => {
-        await api(path + '/suspension', 'PUT', { until: null })
-        await load()
-      })
-    if (current.id === 'roles' && can('users') && can('users', 'write'))
-      action('成员', () => editMembers(row.name))
-    if (current.fields.length && !current.upload) action('编辑', () => edit(row))
-    if (current.id === 'jobs')
-      action('执行一次', async () => notify((await api(path + '/run', 'POST')).result))
-    else if (!(current.id === 'roles' && id === 'viewer'))
-      action(
-        current.id === 'sessions' ? '下线' : '删除',
-        async () => {
-          if (confirm('确认操作：' + (row.name || row.username || id) + '？')) {
-            await api(path, 'DELETE')
-            await load()
-          }
-        },
-        'danger',
-      )
+  if (
+    !current.write && !(current.upload && can('files','delete')) ||
+    current.id === 'assistant' ||
+    (current.id === 'roles' && row.name === 'admin')
+  )
+    return
+  if (current.id === 'sessions' && can('users', 'write') && row.username !== profile.username) {
+    action('限时停用', async () => {
+      const minutes = prompt('停用时长（分钟）', '60')
+      if (minutes === null) return
+      if (!Number.isInteger(+minutes) || +minutes <= 0) throw new Error('请输入正整数')
+      const until = new Date(Date.now() + Number(minutes) * 60000).toISOString()
+      await api('users/' + row.user_id + '/suspension', 'PUT', { until })
+      await load()
+    })
   }
-  $('#grid').replaceChildren(table)
+  if (current.id === 'users' && can('users','status') && row.username !== profile.username)
+    action(row.enabled ? '禁用' : '启用', async () => {
+      if (!confirm('确认更改账号状态：' + row.username + '？')) return
+      await api(path + '/status','PUT',{enabled: !row.enabled})
+      await load()
+    })
+  if (current.id === 'users' && can('users','password'))
+    action('重置密码', () => edit(row, true))
+  if (current.id === 'users' && row.suspended_until && can('users','status'))
+    action('解除停用', async () => {
+      await api(path + '/suspension', 'PUT', { until: null })
+      await load()
+    })
+  if (current.id === 'roles' && can('users') && can('users', 'write'))
+    action('成员', () => editMembers(row.name))
+  if (current.fields.length && !current.upload && current.id !== 'jobs') action('编辑', () => edit(row))
+  if (current.id === 'users' && !can('users','delete')) return
+  if (current.id === 'jobs' || (current.upload && !can('files','delete'))) return
+  if (!(current.id === 'roles' && id === 'viewer'))
+    action(
+      current.id === 'sessions' ? '下线' : '删除',
+      async () => {
+        if (confirm('确认操作：' + (row.name || row.username || id) + '？')) {
+          await api(path, 'DELETE')
+          await load()
+        }
+      },
+      'danger',
+    )
 }
 $('#cancel').onclick = () => $('dialog').close()
 $('#add').onclick = guard(() => edit())
-async function sendFile(file) {
-  const size = 2 * 1024 * 1024
-  if (file.size <= 5 * 1024 * 1024) {
-    const data = new FormData()
-    data.set('file', file)
-    return api('files', 'POST', data)
-  }
-  const key = await api('files/parts', 'POST', { name: file.name, size: file.size })
-  for (let i = 0; i * size < file.size; i++) {
-    const data = new FormData()
-    data.set('file', file.slice(i * size, (i + 1) * size))
-    await api('files/parts/' + key + '/' + i, 'PUT', data)
-  }
-  return api('files/parts/' + key + '/complete', 'POST', {})
-}
 async function editMembers(name) {
   const path = 'roles/' + encodeURIComponent(name) + '/members'
   const selected = await api(path)
@@ -626,13 +474,16 @@ async function choices(path) {
   } while (page <= data.pages)
   return rows.map((x) => [x.id ?? x.name, x.name])
 }
-async function edit(row) {
-  const item = current,
+async function edit(row, reset = false) {
+  const item = reset ? { id: 'reset', fields: ['password'], title: row.username + ' · 重置密码' } : current,
     form = $('#editor'),
     container = $('#editor div')
   container.replaceChildren()
   $('#editor output').textContent = ''
   $('#editor h2').textContent = item.title + ' · ' + (row ? '编辑' : $('#add').textContent)
+  const submit = form.querySelector('button.primary')
+  submit.disabled = false
+  const uploads = new Set()
   let readDetails
   if (item.id === 'assistant') {
     for (const q of questions) container.append(el('p', q))
@@ -657,16 +508,10 @@ async function edit(row) {
       if (field === 'additional_roles')
         options = (await choices('roles')).filter(([v]) => v !== 'admin')
       if (field === 'suspended_until') type = 'datetime-local'
-      if (field === 'permissions')
-        options = (await api('roles'))
-          .find((r) => r.name === 'admin')
-          .permissions.filter(
-            (p) =>
-              !['roles:write', 'users:write', 'rules:write', 'menus:read', 'menus:write'].includes(
-                p,
-              ),
-          )
-          .map((p) => [p, p])
+      if (field === 'permissions') {
+        permissionTree(container, profile.grantable, row?.permissions || [], profile.menus)
+        continue
+      }
       if (field === 'mode')
         options = [
           ['local', '本地'],
@@ -729,7 +574,11 @@ async function edit(row) {
         input.value
     if (item.id === 'assistant' && field === 'key') input.value = assistantKey
     if (spec && !spec.nullable) input.required = true
-    if (field === 'password' && row) input.placeholder = '留空保留原密码'
+    if (reset) {
+      input.required = true
+      input.minLength = 12
+    }
+    if (field === 'password' && row && !reset) input.placeholder = '留空保留原密码'
     if (field === 'suspended_until' && row?.suspended_until) {
       const d = new Date(row[field])
       input.value = new Date(d.getTime() - d.getTimezoneOffset() * 60000).toISOString().slice(0, 16)
@@ -739,15 +588,41 @@ async function edit(row) {
       picker.type = 'file'
       if (spec.widget === 'image') picker.accept = 'image/*'
       picker.onchange = guard(async () => {
-        input.value = 'files/' + (await sendFile(picker.files[0])).id
+        if (!picker.files.length) return
+        uploads.add(picker)
+        picker.disabled = submit.disabled = true
+        picker.setCustomValidity('')
+        $('#editor output').textContent = '上传中…'
+        try {
+          input.value = 'files/' + (await sendFile(picker.files[0])).id
+        } catch (err) {
+          picker.setCustomValidity('上传失败，请重新选择文件')
+          throw err
+        } finally {
+          uploads.delete(picker)
+          picker.disabled = false
+          if (picker.isConnected && !uploads.size) {
+            submit.disabled = false
+            $('#editor output').textContent = ''
+          }
+        }
       })
       label.append(picker)
+    }
+    if (item.id === 'jobs' && field === 'enabled' && !can('jobs','status')) {
+      input.disabled = true
+      const hidden = el('input')
+      hidden.type = 'hidden'
+      hidden.name = field
+      hidden.value = row.enabled
+      label.append(hidden)
     }
     label.append(input)
     container.append(label)
   }
   form.onsubmit = async (e) => {
     e.preventDefault()
+    if (uploads.size) return
     const data = new FormData(form),
       payload = Object.fromEntries(data)
     try {
@@ -764,10 +639,12 @@ async function edit(row) {
         else if (key === 'details' && readDetails) payload.details = readDetails()
       }
       if (item.id === 'assistant') {
+        const requestId = ++generation
         const { question, key, web } = payload
         const result = web
           ? await api('assistant/search', 'POST', { question, key })
           : await api('assistant/query', 'POST', { question, key, history: questions })
+        if (requestId !== generation || current !== item) return
         assistantKey = key
         lastAnswer = { ...result, question }
         assistantPage = 1
@@ -778,7 +655,11 @@ async function edit(row) {
         showAnswer()
         form.reset()
       } else {
-        if (item.upload) await sendFile(data.get('file'))
+        if (reset) {
+          await api('users/' + row.id + '/password', 'PUT', payload)
+          form.reset()
+          if (row.username === profile.username) return signOut()
+        } else if (item.upload) await sendFile(data.get('file'))
         else {
           const update = row && !item.upsert
           await api(
@@ -791,7 +672,7 @@ async function edit(row) {
       }
       $('dialog').close()
     } catch (error) {
-      $('#editor output').textContent = error.message
+      if (error.name !== 'AbortError') $('#editor output').textContent = error.message
     }
   }
   $('dialog').showModal()

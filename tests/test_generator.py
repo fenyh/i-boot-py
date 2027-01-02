@@ -57,6 +57,12 @@ async def test_generated_resource(tmp_path: Path, app: FastAPI, admin: AsyncClie
                 f"CREATE TABLE {child}(id bigint PRIMARY KEY,store bigint REFERENCES {name},description text)"
             )
         )
+    settings.detail = child + ".quantity"
+    async with db.sessions.begin() as conn:
+        await conn.execute(text(f"ALTER TABLE {child} ADD COLUMN quantity integer"))
+    with pytest.raises(SystemExit, match="foreign key"):
+        await generate(settings, target, db)
+    settings.detail = child + ".store"
     helper = tmp_path / "advisor"
     helper.write_text('#!/bin/sh\necho \'{"title":"image"}\'\n')
     helper.chmod(0o700)
@@ -77,11 +83,13 @@ async def test_generated_resource(tmp_path: Path, app: FastAPI, admin: AsyncClie
     with pytest.raises(SystemExit):
         await generate(settings, target, db)
     async with db.sessions.begin() as session:
+        await session.execute(text(f"ALTER TABLE {child} ADD COLUMN internal_note text"))
         await session.execute(text(f"ALTER TABLE {name} ADD COLUMN private_note text"))
     descriptors = tmp_path / "isolated"
     descriptors.mkdir()
     (target / "iboot/business" / f"{name}.json").rename(descriptors / f"{name}.json")
     app.state.resources = await load(db, descriptors)
+    assert "internal_note" not in app.state.resources[name].detail_fields
     url = "/api/business/" + name
     assert (await admin.get(url)).status_code == 403
     async with db.sessions.begin() as session:
@@ -144,11 +152,16 @@ def test_scaffold_profiles(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> N
             "--type",
             "api",
             "--redis",
+            "--modules",
+            "order",
+            "customer",
             "--no-example",
             "--no-admin-web",
         ],
     )
     main()
+    assert "redis:7-alpine" in (target / "compose.yaml").read_text()
+    assert (target / "iboot/extensions/order/__init__.py").is_file()
     config = (target / ".env.example").read_text().splitlines()
     assert {
         "IBOOT_API_ONLY=true",

@@ -2,7 +2,7 @@ from collections.abc import AsyncIterator
 from typing import Annotated
 
 from asyncpg import PostgresError
-from fastapi import Depends, Request
+from fastapi import Depends, Request, Response
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.orm import DeclarativeBase
@@ -33,10 +33,27 @@ class Database:
         self.sessions = async_sessionmaker(self.engine, expire_on_commit=False)
 
 
-async def transaction(request: Request) -> AsyncIterator[AsyncSession]:
+async def transaction(request: Request, response: Response) -> AsyncIterator[AsyncSession]:
     db: Database = request.app.state.db
-    async with db.sessions.begin() as session:
+    async with db.sessions() as session:
         yield session
+        from .http import WRITES, audit_event
+
+        # Commit successful writes with their audit. Middleware covers failed and standalone requests.
+        record = (
+            session.in_transaction()
+            and request.method in WRITES
+            and hasattr(request.state, "actor")
+        )
+        if record:
+            route = request.scope.get("route")
+            session.add(
+                audit_event(
+                    request, response.status_code or getattr(route, "status_code", None) or 200
+                )
+            )
+        await session.commit()
+        request.state.audited = record
 
 
 # Commit before sending success: the commit itself can fail.

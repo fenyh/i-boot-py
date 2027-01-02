@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/fenyh/i-boot-py/actions/workflows/ci.yml/badge.svg)](https://github.com/fenyh/i-boot-py/actions/workflows/ci.yml) · [Apache-2.0](LICENSE) · [贡献指南](CONTRIBUTING.md)
 
-**0.2.0 · Python 3.13 / 3.14 · FastAPI · SQLAlchemy 2 · PostgreSQL**
+**0.3.0 · Python 3.13 / 3.14 · FastAPI · SQLAlchemy 2 · PostgreSQL**
 
 参考 [i-boot4](https://github.com/fenyh/i-boot4) 的异步管理系统脚手架。登录后可以直接管理用户、角色、部门、岗位、菜单、区域、字典、系统参数和公告；从已有业务表生成接口、管理表单和权限迁移。管理台由 FastAPI 同源提供，无需前端构建。
 
@@ -71,11 +71,11 @@ HTTP 状态表示请求结果，业务成功码为 200。分页的 `size` 是符
 ## 管理与运维
 
 - 用户权限取主角色和附加角色的并集。管理员可限时停用账号、撤销在线会话、查看登录及操作日志。菜单控制显示，接口独立鉴权。
-- 任务支持五段 UTC Cron、参数、下次执行时间预览、手动执行和记录查询。自动执行需要单独开启。
+- 任务支持五段 UTC Cron 和带秒的六段 Cron、参数、下次执行时间预览、手动执行和记录查询。自动执行需要单独开启。
 - 支持分片上传、图形验证码、登录加密和独立巡检。模型助手支持授权跨表统计、查询计划复核和明确选择的联网搜索。全局限流需要 Redis。配置见[部署说明](docs/部署.md)。
 - [业务生成器](docs/开发与生成.md)支持树形父子关系、字典、关联选项、范围过滤、图片、附件和主从表。复杂业务可参考[商品模块](iboot/modules/products.py)直接编写路由。
 
-从 0.2.0 更新时先执行 [0203 迁移](docs/部署.md#升级与可选配置)。
+从 0.2.0 更新，特别是已经生成业务模块的工程，请先阅读[迁移与权限变更](docs/部署.md#升级与可选配置)。
 
 ## 从 0.1 升级
 

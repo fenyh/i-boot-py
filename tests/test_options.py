@@ -20,12 +20,17 @@ async def test_captcha_is_single_use(app: FastAPI, admin: AsyncClient) -> None:
     svg = ElementTree.fromstring(b64decode(puzzle["image"].partition(",")[2]))
     assert svg.tag == "{http://www.w3.org/2000/svg}svg" and len(svg) > 2
     challenge = (await admin.get("/api/auth/captcha")).json()["data"]
-    left, _, right, *_ = challenge["question"].split()
+    from iboot.models import Challenge
+
+    async with db.sessions() as session:
+        puzzle_row = await session.get(Challenge, challenge["key"])
+        assert puzzle_row and challenge["image"]
+        answer = puzzle_row.answer
     data = {
         "username": "test_admin",
         "password": PASSWORD,
         "challenge": challenge["key"],
-        "answer": int(left) + int(right),
+        "answer": answer,
     }
     assert (await admin.post("/api/auth/login", json=data)).is_success
     assert (await admin.post("/api/auth/login", json=data)).json()["code"] == 40103
@@ -76,3 +81,25 @@ async def test_job_cleanup_and_navigation(admin: AsyncClient) -> None:
     for path in ("users", "roles", "sessions", "files", "jobs/runs", "catalog/entries", "console"):
         assert (await admin.get("/api/" + path)).is_success
     assert (await admin.get("/admin/")).is_success
+
+
+async def test_redis_failure_and_unrelated_limit(app: FastAPI, admin: AsyncClient) -> None:
+    from redis.asyncio import Redis
+
+    flow = app.state.flow
+    old = flow.redis
+    flow.redis = Redis(host="127.0.0.1", port=1, socket_connect_timeout=0.1)
+    try:
+        body = {"resource": "/api/app/areas", "mode": "local", "requests": 1, "seconds": 86400}
+        assert (await admin.post("/api/rules", json=body)).is_success
+        assert (await admin.get("/api/app/areas")).is_success
+        assert (
+            await admin.post(
+                "/api/rules", json={**body, "resource": "/api/files", "mode": "global"}
+            )
+        ).is_success
+        assert (await admin.get("/api/files")).status_code == 503
+        assert (await admin.get("/api/app/areas")).status_code == 429
+    finally:
+        await flow.redis.aclose()
+        flow.redis = old

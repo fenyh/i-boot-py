@@ -1,8 +1,9 @@
 from datetime import datetime
+from ipaddress import ip_address, ip_network
 
 from fastapi import APIRouter, Request
 from pydantic import AwareDatetime, BaseModel, Field
-from sqlalchemy import delete, func, select
+from sqlalchemy import Select, delete, func, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import IntegrityError
 
@@ -14,7 +15,7 @@ from iboot.core.pagination import Page, Paging, paginate
 from iboot.core.security import NewPassword, Username, hash_password
 from iboot.models import Audit, Grant, LoginSession, Membership, Role, User
 
-from .auth import Current, require
+from .auth import RESERVED, Current, check_permission, require
 from .catalog import Kind, lookup
 
 router = APIRouter(tags=["Accounts"], responses=errors(401, 403, 404, 409))
@@ -47,6 +48,9 @@ class Online(BaseModel):
     user_id: int
     id: int
     username: str
+    ip: str | None
+    agent: str | None
+    location: str | None = None
     expires_at: datetime
 
 
@@ -56,6 +60,10 @@ class Event(BaseModel):
     username: str
     action: str
     status: int
+    ip: str | None
+    agent: str | None
+    duration_ms: int | None
+    reason: str | None
     trace: str
 
 
@@ -74,28 +82,37 @@ async def users(session: Session, params: Paging) -> Result[Page[AccountView]]:
     return Result(data=page)
 
 
-@router.post("/users", dependencies=[require("users:write")])
+@router.post("/users", dependencies=[require("users:create")])
 async def save_account(body: AccountInput, user: Current, session: Session) -> Result[AccountView]:
+    if not body.password:
+        raise Problem(Error.PASSWORD_REQUIRED, "New accounts require a password")
+    await session.close()
+    encoded = await hash_password(body.password.get_secret_value())
     if await session.scalar(select(User.id).where(User.username == body.username)):
         raise Problem(Error.DUPLICATE, "Username already exists")
-    return await write_account(body, user, session, None)
+    return await write_account(body, user, session, None, encoded)
 
 
 @router.put("/users/{key}", dependencies=[require("users:write")])
 async def update_account(
     key: int, body: AccountInput, user: Current, session: Session
 ) -> Result[AccountView]:
+    encoded = None
+    if body.password:
+        await check_permission(user, session, "users:password")
+        await session.close()
+        encoded = await hash_password(body.password.get_secret_value())
     row = await session.get(User, key)
     if row is None or row.username != body.username:
         raise Problem(Error.USER_NOT_FOUND, "Unknown account")
-    return await write_account(body, user, session, row)
+    if body.enabled != row.enabled or body.suspended_until != row.suspended_until:
+        await check_permission(user, session, "users:status")
+    return await write_account(body, user, session, row, encoded)
 
 
 async def write_account(
-    body: AccountInput, user: User, session: Session, row: User | None
+    body: AccountInput, user: User, session: Session, row: User | None, encoded: str | None
 ) -> Result[AccountView]:
-    if not row and not body.password:
-        raise Problem(Error.PASSWORD_REQUIRED, "New accounts require a password")
     if not await session.get(Role, body.role):
         raise Problem(Error.ROLE_NOT_FOUND, "Unknown role")
     additional = set(body.additional_roles) - {body.role}
@@ -119,8 +136,8 @@ async def write_account(
     row.suspended_until = body.suspended_until
     row.role, row.enabled = body.role, body.enabled
     row.department_id, row.post_id = body.department_id, body.post_id
-    if body.password:
-        row.password_hash = await hash_password(body.password.get_secret_value())
+    if encoded:
+        row.password_hash = encoded
     if row.id and (not body.enabled or body.suspended_until or body.password):
         await session.execute(delete(LoginSession).where(LoginSession.user_id == row.id))
     await session.flush()
@@ -131,7 +148,7 @@ async def write_account(
     return Result(data=view)
 
 
-@router.delete("/users/{key}", dependencies=[require("users:write")])
+@router.delete("/users/{key}", dependencies=[require("users:delete")])
 async def delete_user(key: int, user: Current, session: Session) -> Result[None]:
     if key == user.id:
         raise Problem(Error.OWN_ACCOUNT, "Cannot delete yourself")
@@ -156,18 +173,15 @@ async def roles(session: Session, request: Request, user: Current) -> Result[lis
 
 
 @router.post("/roles", dependencies=[require("roles:write")])
-async def save_role(body: RoleView, session: Session, request: Request) -> Result[None]:
+async def save_role(
+    body: RoleView, session: Session, request: Request, user: Current
+) -> Result[None]:
     if body.name == "admin":
         raise Problem(Error.RESERVED_ROLE, "Administrator grants are reserved")
     available = set(await session.scalars(select(Grant.permission).where(Grant.role == "admin")))
     hidden = hidden_permissions(request.app.state.db.settings)
-    if not set(body.permissions) <= available - hidden - {
-        "roles:write",
-        "users:write",
-        "rules:write",
-        "menus:read",
-        "menus:write",
-    }:
+    await check_permission(user, session, "roles:grant")
+    if not set(body.permissions) <= available - hidden - RESERVED:
         raise Problem(Error.INVALID_GRANT, "Unknown or reserved permission")
     await session.execute(insert(Role).values(name=body.name).on_conflict_do_nothing())
     await session.execute(
@@ -189,25 +203,56 @@ async def delete_role(name: str, session: Session) -> Result[None]:
 
 
 @router.get("/sessions", dependencies=[require("sessions:read")])
-async def online(session: Session) -> Result[list[Online]]:
+async def online(session: Session, request: Request) -> Result[list[Online]]:
     rows = await session.execute(
-        select(LoginSession.id, LoginSession.user_id, User.username, LoginSession.expires_at)
+        select(
+            LoginSession.id,
+            LoginSession.user_id,
+            User.username,
+            LoginSession.ip,
+            LoginSession.agent,
+            LoginSession.expires_at,
+        )
         .join(User)
         .where(LoginSession.expires_at > func.now())
         .order_by(LoginSession.id.desc())
     )
-    return Result(data=[Online.model_validate(r) for r in rows.mappings()])
+    online_users = [Online.model_validate(r) for r in rows.mappings()]
+    for user in online_users:
+        if user.ip and request.app.state.regions:
+            try:
+                address = ip_address(user.ip)
+            except ValueError:
+                continue
+            for network in range(address.max_prefixlen, -1, -1):
+                location = request.app.state.regions.get(
+                    str(ip_network((address, network), strict=False))
+                )
+                if location:
+                    user.location = location
+                    break
+    return Result(data=online_users)
 
 
-@router.delete("/sessions/{key}", dependencies=[require("sessions:write")])
+@router.delete("/sessions/{key}", dependencies=[require("sessions:revoke")])
 async def revoke(key: int, session: Session) -> Result[None]:
     await session.execute(delete(LoginSession).where(LoginSession.id == key))
     return Result(data=None)
 
 
 @router.get("/audit", dependencies=[require("audit:read")])
-async def events(session: Session, params: Paging) -> Result[Page[Event]]:
+async def events(
+    session: Session,
+    params: Paging,
+    status: int | None = None,
+    ip: str | None = None,
+    username: str | None = None,
+    operations: bool = False,
+) -> Result[Page[Event]]:
     query = select(Audit).order_by(Audit.id.desc())
+    if operations:
+        query = query.where(Audit.action != "POST /api/auth/login")
+    query = filter_events(query, status, ip, username)
     if params.name:
         query = query.where(
             Audit.action.icontains(params.name, autoescape=True)
@@ -232,7 +277,7 @@ async def members(name: str, session: Session, user: Current) -> Result[list[int
     return Result(data=list(ids))
 
 
-@router.put("/roles/{name}/members", dependencies=[require("users:write"), require("roles:write")])
+@router.put("/roles/{name}/members", dependencies=[require("users:write"), require("roles:grant")])
 async def assign_members(name: str, ids: list[int], session: Session) -> Result[None]:
     if name == "admin":
         raise Problem(Error.RESERVED_ROLE, "Edit administrator accounts individually")
@@ -258,11 +303,44 @@ async def event(key: int, session: Session) -> Result[Event]:
     return Result(data=Event.model_validate(row, from_attributes=True))
 
 
+class PasswordReset(BaseModel):
+    password: NewPassword
+
+
+@router.put("/users/{key}/password", dependencies=[require("users:password")])
+async def reset_password(key: int, body: PasswordReset, session: Session) -> Result[None]:
+    await session.close()
+    encoded = await hash_password(body.password.get_secret_value())
+    row = await session.get(User, key)
+    if not row:
+        raise Problem(Error.USER_NOT_FOUND, "Unknown account")
+    row.password_hash = encoded
+    await session.execute(delete(LoginSession).where(LoginSession.user_id == key))
+    return Result(data=None)
+
+
+class Status(BaseModel):
+    enabled: bool
+
+
+@router.put("/users/{key}/status", dependencies=[require("users:status")])
+async def status(key: int, body: Status, user: Current, session: Session) -> Result[None]:
+    if user.id == key and not body.enabled:
+        raise Problem(Error.OWN_ACCOUNT, "Cannot disable yourself")
+    row = await session.get(User, key)
+    if not row:
+        raise Problem(Error.USER_NOT_FOUND, "Unknown account")
+    row.enabled = body.enabled
+    if not body.enabled:
+        await session.execute(delete(LoginSession).where(LoginSession.user_id == key))
+    return Result(data=None)
+
+
 class Suspension(BaseModel):
     until: AwareDatetime | None
 
 
-@router.put("/users/{key}/suspension", dependencies=[require("users:write")])
+@router.put("/users/{key}/suspension", dependencies=[require("users:status")])
 async def suspend(key: int, body: Suspension, user: Current, session: Session) -> Result[None]:
     if user.id == key:
         raise Problem(Error.OWN_ACCOUNT, "Cannot suspend yourself")
@@ -273,3 +351,31 @@ async def suspend(key: int, body: Suspension, user: Current, session: Session) -
     if body.until:
         await session.execute(delete(LoginSession).where(LoginSession.user_id == key))
     return Result(data=None)
+
+
+def filter_events(
+    query: Select[tuple[Audit]], status: int | None, ip: str | None, username: str | None
+) -> Select[tuple[Audit]]:
+    if status is not None:
+        query = query.where(Audit.status == status)
+    if ip:
+        query = query.where(Audit.ip == ip)
+    if username:
+        query = query.where(Audit.username == username)
+    return query
+
+
+@router.get("/login", dependencies=[require("login:read")])
+async def login_events(
+    session: Session,
+    params: Paging,
+    status: int | None = None,
+    ip: str | None = None,
+    username: str | None = None,
+) -> Result[Page[Event]]:
+    query = select(Audit).where(Audit.action == "POST /api/auth/login").order_by(Audit.id.desc())
+    return Result(
+        data=await paginate(
+            session, filter_events(query, status, ip, username or params.name), params, Event
+        )
+    )

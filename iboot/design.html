@@ -80,7 +80,8 @@
         ' --title ' +
         quote(spec.title) +
         args.join('') +
-        (spec.detail ? ' --detail ' + quote(spec.detail) : '')
+        (spec.detail ? ' --detail ' + quote(spec.detail) : '') +
+        (spec.logical_detail ? ' --logical-detail' : '')
     }
     form.oninput = update
     document.querySelector('button').onclick = () => {

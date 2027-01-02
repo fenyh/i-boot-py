@@ -33,6 +33,7 @@ class Error(IntEnum):
     MODEL_FAILURE = 50201
     DATABASE_UNAVAILABLE = 50300
     MODEL_UNAVAILABLE = 50301
+    LIMIT_UNAVAILABLE = 50302
 
     @property
     def status(self) -> int:

@@ -156,3 +156,50 @@ async def test_scoped_source(admin: AsyncClient, app: FastAPI) -> None:
     assert (await admin.post(URL, json=query)).json()["data"]["rows"] == [
         {"username": "test_admin"}
     ]
+
+
+async def test_unsafe_numbers_and_unrelated_join(app: FastAPI, admin: AsyncClient) -> None:
+    from sqlalchemy import literal, select
+
+    app.state.analytics["ids"] = (
+        "users:read",
+        lambda user: select(literal(9007199254740993).label("id")),
+    )
+    result = await admin.post(URL, json={"source": "ids", "fields": ["id"]})
+    assert result.json()["data"]["rows"] == [{"id": "9007199254740993"}]
+    result = await admin.post(
+        URL,
+        json={
+            "source": "users",
+            "joins": [{"source": "jobs", "left": "enabled", "right": "jobs.enabled"}],
+        },
+    )
+    assert result.status_code == 400
+
+
+async def test_revocation_during_model_call(app: FastAPI, admin: AsyncClient) -> None:
+    async def respond(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        await reader.readuntil(b"\r\n\r\n")
+        async with app.state.db.sessions.begin() as session:
+            await session.execute(
+                text("DELETE FROM role_permissions WHERE permission='assistant:read'")
+            )
+        data = json.dumps(
+            {
+                "choices": [
+                    {"message": {"content": json.dumps({"source": "users", "fields": ["id"]})}}
+                ]
+            }
+        ).encode()
+        writer.write(
+            f"HTTP/1.1 200 OK\r\nContent-Length: {len(data)}\r\nConnection: close\r\n\r\n".encode()
+            + data
+        )
+        await writer.drain()
+        writer.close()
+
+    async with await asyncio.start_server(respond, "127.0.0.1", 0) as server:
+        app.state.db.settings.assistant_url = (
+            f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}"
+        )
+        assert (await admin.post(URL, json={"question": "users"})).status_code == 403

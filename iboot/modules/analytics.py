@@ -105,6 +105,12 @@ def sources(
         "audit",
         select(Audit.id, Audit.username, Audit.action, Audit.status, Audit.created, Audit.trace),
     )
+    add(
+        "login",
+        select(Audit.id, Audit.username, Audit.status, Audit.created, Audit.ip).where(
+            Audit.action == "POST /api/auth/login"
+        ),
+    )
     add("jobs", select(Job.name, Job.cron, Job.description, Job.enabled))
     add("runs", select(Run.id, Run.name, Run.started, Run.success), "jobs")
     if settings.upload:
@@ -136,7 +142,7 @@ def sources(
             name,
             select(
                 table.c.id,
-                *(table.c[k] for k in resource.spec["fields"] if not sensitive.search(k)),
+                *(table.c[k] for k in resource.spec.fields if not sensitive.search(k)),
             ),
         )
         child = resource.detail
@@ -188,7 +194,35 @@ def predicate(column: Any, condition: Condition, question: str | None = None) ->
     return getattr(operator, op)(column, value)
 
 
-def compile_plan(plan: Plan, tables: dict[str, Subquery], question: str | None = None) -> Any:
+def relations(tables: dict[str, Subquery], resources: dict[str, Resource]) -> set[tuple[str, str]]:
+    links = {
+        ("audit.username", "users.username"),
+        ("login.username", "users.username"),
+        ("files.owner", "users.username"),
+        ("users.department_id", "departments.id"),
+        ("users.post_id", "posts.id"),
+        ("entries.parent_id", "dictionaries.id"),
+        ("runs.name", "jobs.name"),
+    }
+    for name, resource in resources.items():
+        if resource.detail is not None:
+            links.add((name + ".id", name + "_details." + resource.foreign))
+    for name, table in tables.items():
+        for col in table.c:
+            for fk in col.foreign_keys:
+                target = fk.target_fullname
+                if target.startswith("catalog."):
+                    continue
+                links.add((name + "." + col.name, target))
+    return {(a, b) for a, b in links if all(k.partition(".")[0] in tables for k in (a, b))}
+
+
+def compile_plan(
+    plan: Plan,
+    tables: dict[str, Subquery],
+    question: str | None = None,
+    links: set[tuple[str, str]] | None = None,
+) -> Any:
     if plan.source not in tables:
         raise invalid()
     root = tables[plan.source]
@@ -202,6 +236,7 @@ def compile_plan(plan: Plan, tables: dict[str, Subquery], question: str | None =
             raise invalid()
         return source.c[field]
 
+    allowed = links if links is not None else relations(tables, {})
     for join in plan.joins:
         left = column(join.left)
         if join.source in active or join.source not in tables:
@@ -210,6 +245,9 @@ def compile_plan(plan: Plan, tables: dict[str, Subquery], question: str | None =
         active[join.source] = other
         right = column(join.right)
         if right.table is not other or left.type.python_type != right.type.python_type:
+            raise invalid()
+        pair = (left.table.name + "." + left.name, right.table.name + "." + right.name)
+        if pair not in allowed and pair[::-1] not in allowed:
             raise invalid()
         relation = relation.join(other, left == right, isouter=join.kind == "left")
 
@@ -265,6 +303,8 @@ def compile_plan(plan: Plan, tables: dict[str, Subquery], question: str | None =
         ):
             raise invalid()
         result = {**groups, **{k: aggregate(m) for k, m in metrics.items()}}
+    if any(len(k.encode()) > 63 for k in result):
+        raise invalid()
     query = select(*(v.label(k) for k, v in result.items())).select_from(relation)
     for cond in plan.filters:
         query = query.where(predicate(column(cond.field), cond, question))

@@ -58,6 +58,7 @@ def failure(
     details: Any = None,
     headers: Mapping[str, str] | None = None,
 ) -> JSONResponse:
+    request.state.reason = message
     result = Failure[Any](
         code=code, msg=message, data=jsonable_encoder(details), trace_id=request.state.trace_id
     )
@@ -66,20 +67,52 @@ def failure(
     return response
 
 
+WRITES = {"POST", "PUT", "DELETE", "PATCH"}
+
+
+def audit_event(request: Request, status: int) -> Audit:
+    return Audit(
+        username=getattr(request.state, "actor", ""),
+        ip=request.client.host if request.client else None,
+        agent=request.headers.get("user-agent", "")[:256],
+        duration_ms=int((perf_counter() - request.state.started) * 1000),
+        reason=getattr(request.state, "reason", None),
+        action=f"{request.method} {request.url.path}",
+        status=status,
+        trace=request.state.trace_id,
+    )
+
+
 def install_http(app: FastAPI) -> None:
     @app.middleware("http")
     async def trace(request: Request, call_next: RequestResponseEndpoint) -> Response:
         request.state.trace_id = uuid4().hex
         token = trace_id.set(request.state.trace_id)
         try:
-            started = perf_counter()
+            started = request.state.started = perf_counter()
             flow = request.app.state.flow
+            response: Response
             rule = flow.rules.get(request.url.path)
-            if rule and rule.mode != "hot" and not await flow.allowed(request.url.path):
-                return failure(request, 429, Error.RATE_LIMIT, "Too many requests")
-            response = await call_next(request)
-            if getattr(request.state, "reload_rules", False) and response.status_code < 400:
-                await flow.reload()
+            try:
+                if rule and rule.mode != "hot" and not await flow.allowed(request.url.path):
+                    response = failure(request, 429, Error.RATE_LIMIT, "Too many requests")
+                else:
+                    response = await call_next(request)
+            except Problem as exc:
+                response = await http_error(request, exc)
+            except Exception as exc:
+                response = await unexpected(request, exc)
+            if (
+                not getattr(request.state, "audited", False)
+                and request.method in WRITES
+                and (hasattr(request.state, "actor") or response.status_code >= 400)
+            ):
+                db: Database = request.app.state.db
+                try:
+                    async with db.sessions.begin() as session:
+                        session.add(audit_event(request, response.status_code))
+                except Exception:
+                    logger.exception("Could not persist audit event")
             logger.info(
                 "%s %s %d %.1fms",
                 request.method,
@@ -87,22 +120,6 @@ def install_http(app: FastAPI) -> None:
                 response.status_code,
                 (perf_counter() - started) * 1000,
             )
-            if request.method in {"POST", "PUT", "DELETE", "PATCH"} and hasattr(
-                request.state, "actor"
-            ):
-                db: Database = request.app.state.db
-                try:
-                    async with db.sessions.begin() as session:
-                        session.add(
-                            Audit(
-                                username=request.state.actor,
-                                action=f"{request.method} {request.url.path}",
-                                status=response.status_code,
-                                trace=request.state.trace_id,
-                            )
-                        )
-                except Exception:
-                    logger.exception("Could not persist audit event")
             response.headers["X-Trace-Id"] = request.state.trace_id
             return response
         finally:
